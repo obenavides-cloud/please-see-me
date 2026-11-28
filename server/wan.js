@@ -14,7 +14,7 @@ export function buildWanWorkflow({image, prompt, unet, clip, vae, seed=42}) {
     "9":n("KSampler",{model:["8",0],positive:["4",0],negative:["5",0],latent_image:["7",0],seed,steps:20,cfg:5,sampler_name:"uni_pc",scheduler:"simple",denoise:1}),
     "10":n("VAEDecode",{samples:["9",0],vae:["3",0]}),
     "11":n("CreateVideo",{images:["10",0],fps:24}),
-    "12":n("SaveVideo",{video:["11",0],filename_prefix:"please-see-me/scene",format:"mp4",codec:"h264"})
+    "12":n("SaveVideo",{video:["11",0],filename_prefix:"please-see-me/scene",format:"mp4"})
   };
 }
 export function selectWanModels(nodes) {
