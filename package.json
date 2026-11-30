@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch server/index.js",
     "start": "node --env-file-if-exists=.env server/index.js",
+    "watchdog": "node --env-file-if-exists=.env server/watchdog.js",
     "build": "mkdir -p dist && cp -R public/. dist/",
     "test": "node --test test/*.test.js"
   },

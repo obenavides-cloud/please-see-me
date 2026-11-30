@@ -1,4 +1,4 @@
-import fs from "node:fs/promises";
+import fs, { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   getProduction,
@@ -9,7 +9,7 @@ import {
   saveRunpodSession
 } from "./store.js";
 import { getBudget, getStopAt } from "./budget.js";
-import { resumePod } from "./runpod.js";
+import { executePodCommand, resumePod } from "./runpod.js";
 import {
   getComfyStatus,
   inspectComfyModels,
@@ -19,16 +19,18 @@ import {
   fetchComfyFile
 } from "./comfy.js";
 import { validateGraphInputs } from "./wan.js";
-import { createWanWorkflow, SCENE_SECONDS } from "./production.js";
-import { assembleProduction, validateVideo } from "./video.js";
+import { createPilotStoryboard, createStoryboard, createWanWorkflow, SCENE_SECONDS } from "./production.js";
+import { assembleProduction, extractLastFrame, validateVideo } from "./video.js";
 import { finishRunpodSession } from "./runpod-session.js";
+import { scheduleWatchdogSession } from "./watchdog-client.js";
 
 const activeProductions = new Set();
 const MAX_SCENE_ATTEMPTS = 3;
-const DEFAULT_SCENE_SECONDS = 300;
+const DEFAULT_SCENE_SECONDS = 660;
 const DEFAULT_STARTUP_SECONDS = 300;
 const AUTO_STOP_GUARD_SECONDS = 120;
-const PRODUCTION_TERMINAL_STATES = new Set(["completed", "failed"]);
+const RETRY_RESERVE_FACTOR = 1.25;
+const PRODUCTION_TERMINAL_STATES = new Set(["quality-review", "completed", "failed"]);
 
 function dataPath(directory, filename) {
   return path.resolve(process.env.DATA_DIR || "data", directory, filename);
@@ -48,10 +50,25 @@ function persist(production) {
 }
 
 export function estimateProduction(production) {
-  const sceneSeconds = Number(process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE || DEFAULT_SCENE_SECONDS);
-  const startupSeconds = Number(process.env.RUNPOD_STARTUP_ESTIMATE_SECONDS || DEFAULT_STARTUP_SECONDS);
+  const completedScenes = getProductions()
+    .flatMap((item) => item.scenes || [])
+    .map((scene) => Number(scene.renderSeconds))
+    .filter((seconds) => Number.isFinite(seconds) && seconds > 0)
+    .sort((a, b) => a - b);
+  const fallbackSceneSeconds = Number(process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE || DEFAULT_SCENE_SECONDS);
+  const sceneSeconds = completedScenes.length
+    ? completedScenes[Math.ceil(completedScenes.length * 0.9) - 1]
+    : fallbackSceneSeconds;
+  const startupSamples = getProductions()
+    .map((item) => Number(item.startupSeconds))
+    .filter((seconds) => Number.isFinite(seconds) && seconds >= 0)
+    .sort((a, b) => a - b);
+  const fallbackStartupSeconds = Number(process.env.RUNPOD_STARTUP_ESTIMATE_SECONDS || DEFAULT_STARTUP_SECONDS);
+  const startupSeconds = startupSamples.length
+    ? startupSamples[Math.ceil(startupSamples.length * 0.9) - 1]
+    : fallbackStartupSeconds;
   const hourlyRateUsd = Number(process.env.RUNPOD_GPU_RATE_USD || 0);
-  const maxBudgetUsd = Number(process.env.RUNPOD_MAX_BUDGET_USD || 6);
+  const maxBudgetUsd = Number(process.env.RUNPOD_MAX_BUDGET_USD || 10);
   if (!Number.isFinite(sceneSeconds) || sceneSeconds <= 0) {
     throw new Error("RUNPOD_ESTIMATED_SECONDS_PER_SCENE must be greater than zero");
   }
@@ -62,7 +79,8 @@ export function estimateProduction(production) {
     throw new Error("RUNPOD_GPU_RATE_USD must be greater than zero");
   }
   const budget = getBudget(maxBudgetUsd, getCosts());
-  const estimatedRenderSeconds = production.scenes.length * sceneSeconds;
+  const pendingScenes = production.scenes.filter((scene) => scene.status !== "completed").length;
+  const estimatedRenderSeconds = pendingScenes * sceneSeconds * RETRY_RESERVE_FACTOR;
   const estimatedGpuSeconds = startupSeconds + estimatedRenderSeconds;
   const guardedSeconds = estimatedGpuSeconds + AUTO_STOP_GUARD_SECONDS;
   const estimatedCostUsd = guardedSeconds / 3600 * hourlyRateUsd;
@@ -73,8 +91,13 @@ export function estimateProduction(production) {
   }
   return {
     sceneCount: production.scenes.length,
+    estimatedRenderSceneCount: pendingScenes,
     secondsPerScene: sceneSeconds,
     startupSeconds,
+    timingBasis: completedScenes.length
+      ? `P90 of ${completedScenes.length} measured scene renders`
+      : `observed initial render baseline (${fallbackSceneSeconds}s/scene)`,
+    retryReserveFactor: RETRY_RESERVE_FACTOR,
     estimatedRenderSeconds,
     estimatedGpuSeconds,
     estimatedCostUsd,
@@ -152,6 +175,7 @@ async function renderScene(production, scene, referenceImage, models) {
   let lastError;
 
   for (let attempt = scene.attempts || 0; attempt < MAX_SCENE_ATTEMPTS; attempt += 1) {
+    const renderStartedAt = Date.now();
     scene.attempts = attempt + 1;
     scene.status = "queued";
     scene.error = undefined;
@@ -185,9 +209,13 @@ async function renderScene(production, scene, referenceImage, models) {
       if (validation.duration > SCENE_SECONDS + 0.5) {
         throw new Error(`Scene ${scene.index} is longer than the validated 5.04-second workflow`);
       }
+      const lastFrameFile = `${production.id}-scene-${String(scene.index).padStart(3, "0")}-last.png`;
+      await extractLastFrame(resultFile, dataPath("uploads", lastFrameFile));
       scene.status = "completed";
       scene.outputFile = path.basename(resultFile);
+      scene.lastFrameFile = lastFrameFile;
       scene.validation = validation;
+      scene.renderSeconds = (Date.now() - renderStartedAt) / 1000;
       scene.completedAt = new Date().toISOString();
       scene.progressMessage = "Scene rendered and validated";
       scene.promptId = null;
@@ -209,6 +237,30 @@ async function renderScene(production, scene, referenceImage, models) {
   throw new Error(`Scene ${scene.index} failed after ${MAX_SCENE_ATTEMPTS} attempts: ${lastError?.message || "unknown error"}`);
 }
 
+async function bootstrapPod(podId) {
+  const script = await readFile(new URL("../scripts/bootstrap-comfy.py", import.meta.url), "utf8");
+  const env = {
+    PSM_MODELS_DIR: process.env.PSM_MODELS_DIR || "/workspace/psm-models",
+    COMFYUI_ROOT: process.env.COMFYUI_ROOT || "/opt/comfyui-baked",
+    COMFYUI_PYTHON: process.env.COMFYUI_PYTHON || "python3",
+    COMFYUI_START_ARGS: process.env.COMFYUI_START_ARGS ||
+      JSON.stringify(["main.py", "--listen", "0.0.0.0", "--port", process.env.COMFYUI_PORT || "8188"]),
+    COMFYUI_PORT: process.env.COMFYUI_PORT || "8188",
+    COMFYUI_BOOTSTRAP_LOG: process.env.COMFYUI_BOOTSTRAP_LOG || "/workspace/comfyui-bootstrap.log"
+  };
+  const deadline = Date.now() + Number(process.env.COMFY_STARTUP_TIMEOUT_MS || 300000);
+  while (Date.now() < deadline) {
+    try {
+      await executePodCommand(podId, ["python3", "-c", script], env);
+      return;
+    } catch (error) {
+      if (![409, 502, 503].includes(error.status)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, deadline - Date.now())));
+    }
+  }
+  throw new Error("Runpod Pod did not become available for authenticated ComfyUI bootstrap");
+}
+
 async function runProduction(id) {
   if (activeProductions.has(id)) return;
   activeProductions.add(id);
@@ -225,29 +277,45 @@ async function runProduction(id) {
     }
 
     updateProduction(id, { status: "starting", phase: "starting-pod", error: null });
+    const startupStartedAt = Date.now();
     await resumePod(session.podId);
+    await bootstrapPod(session.podId);
     const models = await waitForComfyAndModels();
     production = getProduction(id);
-    updateProduction(id, { status: "running", phase: "rendering", modelsReady: true });
-
-    const referenceBytes = await fs.readFile(dataPath("uploads", production.referenceFile));
-    const referenceImage = await uploadComfyImage(
-      `${production.id}-reference${path.extname(production.referenceFile)}`,
-      referenceBytes,
-      production.referenceMimeType
-    );
+    updateProduction(id, {
+      status: "running",
+      phase: "rendering",
+      modelsReady: true,
+      startupSeconds: (Date.now() - startupStartedAt) / 1000
+    });
     const sceneFiles = [];
+    let referencePath = dataPath("uploads", production.referenceFile);
     for (const scene of production.scenes) {
       if (scene.status === "completed" && scene.outputFile) {
-        sceneFiles.push(dataPath("results", scene.outputFile));
+        const outputPath = dataPath("results", scene.outputFile);
+        if (!scene.lastFrameFile) {
+          scene.lastFrameFile = `${production.id}-scene-${String(scene.index).padStart(3, "0")}-last.png`;
+          await extractLastFrame(outputPath, dataPath("uploads", scene.lastFrameFile));
+          persist(production);
+        }
+        sceneFiles.push(outputPath);
+        referencePath = dataPath("uploads", scene.lastFrameFile);
         continue;
       }
-      sceneFiles.push(await renderScene(production, scene, referenceImage, models));
+      const referenceImage = await uploadComfyImage(
+        `${production.id}-scene-${String(scene.index).padStart(3, "0")}-reference${path.extname(referencePath)}`,
+        await fs.readFile(referencePath),
+        "image/png"
+      );
+      const sceneFile = await renderScene(production, scene, referenceImage, models);
+      sceneFiles.push(sceneFile);
+      referencePath = dataPath("uploads", scene.lastFrameFile);
     }
 
     production = getProduction(id);
     updateProduction(id, { status: "assembling", phase: "assembling", progressMessage: "Assembling final video and synchronized subtitles" });
-    const outputFile = `${production.id}-final.mp4`;
+    const isPilot = production.mode === "pilot";
+    const outputFile = `${production.id}-${isPilot ? "pilot" : "final"}.mp4`;
     const outputPath = dataPath("results", outputFile);
     const subtitles = await assembleProduction({
       inputs: sceneFiles,
@@ -255,7 +323,8 @@ async function runProduction(id) {
       output: outputPath,
       lyricsEnglish: production.lyricsEnglish,
       lyricsSpanish: production.lyricsSpanish,
-      duration: production.duration
+      duration: production.duration,
+      lyricTimings: production.lyricTimings
     });
     const validation = await validateVideo(outputPath, {
       minDuration: Math.max(0.9, production.duration - 0.1),
@@ -264,14 +333,27 @@ async function runProduction(id) {
     });
     if (!validation.hasAudio) throw new Error("Final MP4 is missing its song audio track");
 
+    const output = `/api/results/${encodeURIComponent(outputFile)}`;
     updateProduction(id, {
-      outputFile,
-      output: `/api/results/${encodeURIComponent(outputFile)}`,
-      subtitlesEnglish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesEnglish))}`,
-      subtitlesSpanish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesSpanish))}`,
-      validation,
+      ...(isPilot
+        ? {
+            pilotOutputFile: outputFile,
+            pilotOutput: output,
+            pilotValidation: validation,
+            pilotSubtitlesEnglish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesEnglish))}`,
+            pilotSubtitlesSpanish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesSpanish))}`
+          }
+        : {
+            outputFile,
+            output,
+            subtitlesEnglish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesEnglish))}`,
+            subtitlesSpanish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesSpanish))}`,
+            validation
+          }),
       phase: "stopping-pod",
-      progressMessage: "Final video is saved; stopping the GPU Pod"
+      progressMessage: isPilot
+        ? "Pilot preview is ready; stopping the GPU Pod"
+        : "Final video is saved; stopping the GPU Pod"
     });
   } catch (error) {
     production = getProduction(id);
@@ -288,7 +370,15 @@ async function runProduction(id) {
     try {
       const stop = await finishRunpodSession();
       production = getProduction(id);
-      if (production && production.phase === "stopping-pod" && stop.stopped) {
+      if (production && production.phase === "stopping-pod" && stop.stopped && production.mode === "pilot") {
+        updateProduction(id, {
+          status: "quality-review",
+          phase: "quality-review",
+          stoppedAt: new Date().toISOString(),
+          costUsd: stop.costUsd,
+          progressMessage: "Pilot preview is ready for visual quality review"
+        });
+      } else if (production && production.phase === "stopping-pod" && stop.stopped) {
         updateProduction(id, {
           status: "completed",
           phase: "completed",
@@ -327,7 +417,64 @@ function launchProduction(id) {
   });
 }
 
-export function beginProduction(id) {
+export function approvePilotQuality(id) {
+  const production = getProduction(id);
+  if (!production || production.status !== "quality-review" || production.mode !== "pilot") {
+    throw new Error("A completed pilot must be reviewed before full production");
+  }
+  const full = createStoryboard({
+    id,
+    duration: production.songDuration,
+    concept: production.concept,
+    characterDescription: production.characterDescription,
+    lyricsEnglish: production.lyricsEnglish.join("\n"),
+    lyricsSpanish: production.lyricsSpanish.join("\n")
+  });
+  const approvedScenes = new Map(
+    production.scenes
+      .filter((scene) => scene.status === "completed" && scene.outputFile)
+      .map((scene) => [scene.fullSceneIndex, scene])
+  );
+  production.scenes = full.scenes.map((scene) => {
+    const pilot = approvedScenes.get(scene.index);
+    if (!pilot) return { ...scene, status: "pending", attempts: 0, promptId: null };
+    return {
+      ...scene,
+      status: "completed",
+      attempts: pilot.attempts,
+      promptId: null,
+      outputFile: pilot.outputFile,
+      lastFrameFile: pilot.lastFrameFile,
+      renderSeconds: pilot.renderSeconds,
+      validation: pilot.validation,
+      completedAt: pilot.completedAt,
+      progressMessage: "Reused from quality-approved pilot"
+    };
+  });
+  production.mode = "full";
+  production.duration = production.songDuration;
+  production.totalScenes = full.scenes.length;
+  production.completedScenes = production.scenes.filter((scene) => scene.status === "completed").length;
+  production.qualityApprovedAt = new Date().toISOString();
+  production.status = "prepared";
+  production.phase = "prepared";
+  production.error = null;
+  production.estimate = null;
+  production.progressMessage = "Pilot quality approved; review the measured full-production estimate";
+  persist(production);
+  let estimate = null;
+  let estimateError = null;
+  try {
+    estimate = estimateProduction(production);
+    production.estimate = estimate;
+    persist(production);
+  } catch (error) {
+    estimateError = error.message;
+  }
+  return { production, estimate, estimateError };
+}
+
+export async function beginProduction(id) {
   const production = getProduction(id);
   if (!production) throw new Error("Production was not found");
   if (production.status !== "prepared") throw new Error("Production is not ready to start");
@@ -341,10 +488,9 @@ export function beginProduction(id) {
 
   const estimate = estimateProduction(production);
   const startedAt = new Date().toISOString();
-  const budget = getBudget(Number(process.env.RUNPOD_MAX_BUDGET_USD || 6), getCosts());
+  const budget = getBudget(Number(process.env.RUNPOD_MAX_BUDGET_USD || 10), getCosts());
   const budgetStopAt = getStopAt(startedAt, budget.remainingUsd, estimate.hourlyRateUsd);
-  const estimatedStopAt = new Date(Date.parse(startedAt) + estimate.estimatedGpuSeconds * 1000).toISOString();
-  const stopAt = Date.parse(estimatedStopAt) < Date.parse(budgetStopAt) ? estimatedStopAt : budgetStopAt;
+  const stopAt = budgetStopAt;
   const session = {
     podId,
     productionId: id,
@@ -354,6 +500,7 @@ export function beginProduction(id) {
     budgetLimitUsd: estimate.budgetLimitUsd,
     estimatedCostUsd: estimate.estimatedCostUsd
   };
+  await scheduleWatchdogSession(session);
   saveRunpodSession(session);
   updateProduction(id, {
     status: "starting",
@@ -374,6 +521,13 @@ export function resumeActiveProductions() {
       launchProduction(production.id);
     } else if (PRODUCTION_TERMINAL_STATES.has(production.status) || production.status === "prepared") {
       continue;
+    } else if (production.phase === "stopping-pod" && production.mode === "pilot" &&
+        production.pilotOutputFile && production.pilotValidation) {
+      updateProduction(production.id, {
+        status: "quality-review",
+        phase: "quality-review",
+        progressMessage: "Pilot exported and verified stopped before the backend restarted"
+      });
     } else if (production.phase === "stopping-pod" && production.outputFile && production.validation) {
       updateProduction(production.id, {
         status: "completed",

@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getBudget, getSessionCost, getStopAt } from "../server/budget.js";
 
-test("budget accounts previous recorded usage and cannot exceed US$6", () => {
+test("budget accounts previous recorded usage and accepts configured limits above US$6", () => {
   assert.deepEqual(getBudget(6, [{ costUsd: 1.25 }, { costUsd: 0.75 }]), {
     maxBudgetUsd: 6,
     spentUsd: 2,
     remainingUsd: 4
   });
-  assert.equal(getBudget(20, []).maxBudgetUsd, 6);
+  assert.equal(getBudget(15, []).maxBudgetUsd, 15);
 });
 
 test("auto-stop reserves two minutes and estimated session cost uses elapsed time", () => {

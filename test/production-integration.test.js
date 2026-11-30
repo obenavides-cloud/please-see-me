@@ -15,11 +15,17 @@ const envKeys = [
   "RUNPOD_API_KEY",
   "RUNPOD_POD_ID",
   "RUNPOD_API_URL",
+  "RUNPOD_REST_API_URL",
   "RUNPOD_BILLING_APPROVED",
   "RUNPOD_GPU_RATE_USD",
   "RUNPOD_MAX_BUDGET_USD",
   "RUNPOD_ESTIMATED_SECONDS_PER_SCENE",
+  "RUNPOD_WATCHDOG_URL",
+  "RUNPOD_WATCHDOG_TOKEN",
+  "PUBLIC_BASE_URL",
   "COMFYUI_URL",
+  "LYRIC_ALIGNER_COMMAND",
+  "LYRIC_ALIGNMENT_LANGUAGE",
   "COMFY_POLL_INTERVAL_MS",
   "COMFY_STARTUP_TIMEOUT_MS"
 ];
@@ -40,6 +46,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
   const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
   const podOperations = [];
   const submittedWorkflows = [];
+  const watchdogSessions = [];
   let mockVideo;
   let promptRequests = 0;
   let modelsAvailable = true;
@@ -47,8 +54,17 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
   const runpod = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     assert.equal(request.headers.authorization, "Bearer mock-key");
+    if (request.url === "/v2/pods/mock-pod/exec") {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      assert.equal(body.command[0], "python3");
+      assert.match(body.command[2], /MODEL_LINKS/);
+      podOperations.push("bootstrap");
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ stdout: '{"ready":true}', stderr: "", exitCode: 0, timedOut: false }));
+      return;
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (body.query.includes("podResume")) {
       podOperations.push("resume");
       response.writeHead(200, { "Content-Type": "application/json" });
@@ -61,6 +77,36 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ data: { myself: { pods: [{ id: "mock-pod", name: "Mock", desiredStatus: "EXITED" }] } } }));
     }
+  });
+
+  const watchdog = createServer(async (request, response) => {
+    const authorized = request.headers.authorization === "Bearer mock-watchdog-token";
+    if (!authorized) {
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (request.method === "GET" && request.url === "/health") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        ready: true,
+        directRunpodStop: true,
+        persistentSessions: true,
+        instanceId: "mock-independent-watchdog"
+      }));
+      return;
+    }
+    if (request.method === "POST" && request.url === "/sessions") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const session = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      watchdogSessions.push(session);
+      response.writeHead(201, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ scheduled: true, sessionId: session.sessionId }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
   });
 
   const comfy = createServer(async (request, response) => {
@@ -134,12 +180,12 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
 
   let appServer;
   try {
-    await Promise.all([listen(runpod), listen(comfy)]);
+    await Promise.all([listen(runpod), listen(comfy), listen(watchdog)]);
     const songPath = path.join(temp, "song.mp3");
     const videoPath = path.join(temp, "scene.mp4");
     const referencePath = path.join(temp, "reference.png");
     await exec("ffmpeg", [
-      "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=278",
       "-c:a", "libmp3lame", songPath
     ]);
     await exec("ffmpeg", [
@@ -156,17 +202,29 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     process.env.RUNPOD_API_KEY = "mock-key";
     process.env.RUNPOD_POD_ID = "mock-pod";
     process.env.RUNPOD_API_URL = `http://127.0.0.1:${runpod.address().port}/graphql`;
+    process.env.RUNPOD_REST_API_URL = `http://127.0.0.1:${runpod.address().port}/v2`;
     process.env.RUNPOD_BILLING_APPROVED = "true";
     process.env.RUNPOD_GPU_RATE_USD = "0.71";
-    process.env.RUNPOD_MAX_BUDGET_USD = "6";
+    process.env.RUNPOD_MAX_BUDGET_USD = "10";
     process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "1";
     process.env.COMFYUI_URL = `http://127.0.0.1:${comfy.address().port}`;
+    process.env.LYRIC_ALIGNER_COMMAND = JSON.stringify([
+      process.execPath,
+      path.resolve("test/fixtures/mock-aligner.js")
+    ]);
+    process.env.RUNPOD_WATCHDOG_URL = `http://127.0.0.1:${watchdog.address().port}`;
+    process.env.RUNPOD_WATCHDOG_TOKEN = "mock-watchdog-token";
     process.env.COMFY_POLL_INTERVAL_MS = "10";
     process.env.COMFY_STARTUP_TIMEOUT_MS = "2000";
 
     appServer = createApp().listen(0, "127.0.0.1");
     await once(appServer, "listening");
-    const base = `http://127.0.0.1:${appServer.address().port}`;
+    let base = `http://127.0.0.1:${appServer.address().port}`;
+    process.env.PUBLIC_BASE_URL = "https://studio.example.test";
+    const health = await json(await fetch(`${base}/api/health`));
+    assert.equal(health.watchdogConfigured, true);
+    assert.equal(JSON.stringify(health).includes("mock-key"), false);
+    assert.equal(JSON.stringify(health).includes("mock-watchdog-token"), false);
     const form = new FormData();
     form.append("song", new Blob([await readFile(songPath)], { type: "audio/mpeg" }), "song.mp3");
     form.append("reference", new Blob([await readFile(referencePath)], { type: "image/png" }), "reference.png");
@@ -176,7 +234,9 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     form.append("lyricsSpanish", "Encontraré mi camino");
 
     const prepared = await json(await fetch(`${base}/api/production/prepare`, { method: "POST", body: form }));
-    assert.equal(prepared.production.scenes.length, 1);
+    assert.equal(prepared.production.scenes.length, 4);
+    assert.equal(prepared.production.mode, "pilot");
+    assert.ok(prepared.production.songDuration >= 278);
     assert.ok(prepared.estimate.estimatedCostUsd > 0);
 
     process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "50000";
@@ -187,6 +247,19 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     });
     assert.equal(overBudget.status, 409);
     assert.match((await overBudget.json()).error, /exceeds the remaining budget/);
+    assert.deepEqual(podOperations, []);
+
+    process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "1";
+    const watchdogUrl = process.env.RUNPOD_WATCHDOG_URL;
+    delete process.env.RUNPOD_WATCHDOG_URL;
+    const noWatchdog = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved: true })
+    });
+    assert.equal(noWatchdog.status, 409);
+    assert.match((await noWatchdog.json()).error, /RUNPOD_WATCHDOG_URL/);
+    process.env.RUNPOD_WATCHDOG_URL = watchdogUrl;
     assert.deepEqual(podOperations, []);
 
     process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "1";
@@ -214,25 +287,52 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    assert.equal(production.status, "completed", production.error || "production did not finish");
-    assert.equal(production.validation.width, 1920);
-    assert.equal(production.validation.height, 1080);
-    assert.equal(production.validation.hasAudio, true);
+    assert.equal(production.status, "quality-review", production.error || "pilot did not finish");
+    assert.equal(production.pilotValidation.width, 1920);
+    assert.equal(production.pilotValidation.height, 1080);
+    assert.equal(production.pilotValidation.hasAudio, true);
     assert.equal(production.scenes[0].status, "completed");
     assert.equal(production.scenes[0].attempts, 2);
-    assert.deepEqual(podOperations, ["resume", "stop"]);
-    assert.equal(submittedWorkflows.length, 2);
+    assert.deepEqual(podOperations, ["resume", "bootstrap", "stop"]);
+    assert.equal(submittedWorkflows.length, 5);
     assert.equal(submittedWorkflows[1]["7"].inputs.start_image[0], "6");
     assert.equal(submittedWorkflows[1]["7"].inputs.length, 121);
+    assert.equal(watchdogSessions.length, 1);
+    assert.equal(watchdogSessions[0].podId, "mock-pod");
 
-    const english = await fetch(`${base}${production.subtitlesEnglish}`).then((response) => response.text());
-    const spanish = await fetch(`${base}${production.subtitlesSpanish}`).then((response) => response.text());
+    const english = await fetch(`${base}${production.pilotSubtitlesEnglish}`).then((response) => response.text());
+    const spanish = await fetch(`${base}${production.pilotSubtitlesSpanish}`).then((response) => response.text());
     assert.match(english, /I will find my way/);
     assert.match(spanish, /Encontraré mi camino/);
-    const ass = await readFile(path.join(temp, "data", "results", `${production.id}-final.mp4.ass`), "utf8");
+    const ass = await readFile(path.join(temp, "data", "results", `${production.id}-pilot.mp4.ass`), "utf8");
     assert.match(ass, /\\k\d+/);
+    assert.match(ass, /\{\\k10\}/);
+    assert.match(ass, /\{\\k30\}/);
     assert.match(ass, /Style: Spanish/);
     assert.deepEqual(JSON.parse(await readFile(path.join(temp, "data", "costs.json"), "utf8")).length, 1);
+
+    const qualityApproved = await json(await fetch(`${base}/api/production/${production.id}/approve-quality`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ qualityApproved: true })
+    }));
+    assert.equal(qualityApproved.production.mode, "full");
+    assert.equal(qualityApproved.production.scenes.length, 56);
+    assert.equal(qualityApproved.production.completedScenes, 4);
+    assert.ok(qualityApproved.production.scenes.slice(0, 4).every((scene) => scene.status === "completed"));
+    assert.match(qualityApproved.estimate.timingBasis, /measured scene renders/);
+    assert.deepEqual(podOperations, ["resume", "bootstrap", "stop"]);
+
+    appServer.closeAllConnections();
+    await new Promise((resolve) => appServer.close(resolve));
+    appServer = createApp().listen(0, "127.0.0.1");
+    await once(appServer, "listening");
+    base = `http://127.0.0.1:${appServer.address().port}`;
+    const restored = await json(await fetch(`${base}/api/production/${production.id}`));
+    assert.equal(restored.production.pilotOutput, production.pilotOutput);
+    assert.equal(restored.production.scenes.length, 56);
+    assert.equal(restored.production.lyricTimings, undefined);
+    assert.equal((await fetch(`${base}${production.pilotOutput}`)).status, 200);
 
     modelsAvailable = false;
     const secondForm = new FormData();
@@ -255,13 +355,13 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     const failureDeadline = Date.now() + 10000;
     while (Date.now() < failureDeadline) {
       failedProduction = (await json(await fetch(`${base}/api/production/${missingModels.production.id}`))).production;
-      if (failedProduction.status === "failed" && podOperations.length === 4) break;
+      if (failedProduction.status === "failed" && podOperations.length === 6) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.equal(failedProduction.status, "failed");
     assert.match(failedProduction.error, /No model download was attempted/);
-    assert.equal(submittedWorkflows.length, 2);
-    assert.deepEqual(podOperations, ["resume", "stop", "resume", "stop"]);
+    assert.equal(submittedWorkflows.length, 5);
+    assert.deepEqual(podOperations, ["resume", "bootstrap", "stop", "resume", "bootstrap", "stop"]);
   } finally {
     if (appServer) {
       appServer.closeAllConnections();
@@ -269,9 +369,11 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     }
     runpod.closeAllConnections();
     comfy.closeAllConnections();
+    watchdog.closeAllConnections();
     await Promise.all([
       new Promise((resolve) => runpod.close(resolve)),
-      new Promise((resolve) => comfy.close(resolve))
+      new Promise((resolve) => comfy.close(resolve)),
+      new Promise((resolve) => watchdog.close(resolve))
     ]);
     for (const key of envKeys) {
       if (previousEnv[key] === undefined) delete process.env[key];

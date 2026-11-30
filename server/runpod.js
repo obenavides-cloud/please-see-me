@@ -19,6 +19,74 @@ async function graphql(query, variables = {}) {
   return body.data;
 }
 
+async function runpodRest(pathname, options = {}) {
+  const apiKey = process.env.RUNPOD_API_KEY;
+  if (!apiKey) throw new Error("RUNPOD_API_KEY is not configured");
+  const base = (process.env.RUNPOD_REST_API_URL || "https://api.runpod.io/v2").replace(/\/$/, "");
+  const response = await fetch(`${base}${pathname}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {})
+    },
+    signal: options.signal || AbortSignal.timeout(25000)
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(body?.detail || body?.error?.message || `Runpod REST HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+export async function executePodCommand(podId, command, env = {}) {
+  const result = await runpodRest(`/pods/${encodeURIComponent(podId)}/exec`, {
+    method: "POST",
+    body: JSON.stringify({
+      command,
+      env,
+      timeoutSeconds: 20,
+      cwd: "/workspace"
+    })
+  });
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error(
+      `Runpod Pod bootstrap failed${result.timedOut ? " (command timed out)" : ` (exit ${result.exitCode})`}: ` +
+      String(result.stderr || result.stdout || "No command output").slice(0, 1000)
+    );
+  }
+  return result;
+}
+
+export async function getPodV2(podId) {
+  return runpodRest(`/pods/${encodeURIComponent(podId)}`);
+}
+
+export async function stopPodV2(podId) {
+  const pod = await getPodV2(podId);
+  if (["EXITED", "STOPPED"].includes(pod.status)) {
+    return { id: pod.id, status: pod.status, verified: true };
+  }
+  await runpodRest(`/pods/${encodeURIComponent(podId)}/action`, {
+    method: "POST",
+    body: JSON.stringify({ action: "stop" })
+  });
+  const timeoutMs = Number(process.env.RUNPOD_STOP_VERIFY_TIMEOUT_MS || 120000);
+  const intervalMs = Number(process.env.RUNPOD_POLL_INTERVAL_MS || 5000);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    const current = await getPodV2(podId);
+    if (["EXITED", "STOPPED"].includes(current.status)) {
+      return { id: current.id, status: current.status, verified: true };
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, deadline - Date.now())));
+  }
+  throw new Error(`Runpod Pod ${podId} did not reach a verified stopped state`);
+}
+
 export async function getPods() {
   const data = await graphql(`
     query Pods {
@@ -36,6 +104,9 @@ export async function getPods() {
 }
 
 export async function resumePod(podId) {
+  const existing = (await getPods()).find((pod) => pod.id === podId);
+  if (!existing) throw new Error(`Runpod Pod ${podId} was not found`);
+  if (existing.desiredStatus === "RUNNING") return existing;
   const data = await graphql(`
     mutation Resume($podId: String!, $gpuCount: Int) {
       podResume(input: { podId: $podId, gpuCount: $gpuCount }) {

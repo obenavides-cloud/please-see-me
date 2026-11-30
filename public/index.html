@@ -21,6 +21,7 @@
           <h2>RunPod safety</h2>
           <dl>
             <div><dt>API</dt><dd id="runpodApi">--</dd></div>
+            <div><dt>Independent watchdog</dt><dd id="watchdogState">--</dd></div>
             <div><dt>Pod</dt><dd id="podState">--</dd></div>
             <div><dt>Maximum budget</dt><dd id="maxBudget">--</dd></div>
           </dl>
@@ -41,7 +42,7 @@
 
         <article class="panel span-2">
           <h2>Create a video</h2>
-          <p>Upload the final song and a character reference, then provide aligned English and Spanish lyrics. The storyboard is generated automatically from the story concept, lyric moments, and visual continuity cues.</p>
+          <p>Upload the final song and a character reference, then provide aligned English and Spanish lyrics. Studio creates a four-scene, approximately 20-second pilot first. Review the real preview and approve its character movement, continuity, expressions, and story before estimating and starting the full video.</p>
           <form id="productionForm">
             <div class="form-grid">
               <label>Song file
@@ -73,14 +74,21 @@
         </article>
 
         <article id="productionPanel" class="panel span-2" hidden>
-          <h2>Storyboard and cost approval</h2>
+          <h2>Pilot and production approval</h2>
           <div id="productionSummary"></div>
           <div id="estimate" class="estimate"></div>
           <p id="estimateError" class="error" hidden></p>
-          <label class="approval"><input id="approveBudget" type="checkbox" /> I approve the displayed GPU cost estimate and authorize starting the existing Pod.</label>
+          <label id="budgetApproval" class="approval"><input id="approveBudget" type="checkbox" /> I approve the displayed GPU cost estimate and authorize starting the existing Pod.</label>
           <div class="actions">
-            <button id="startProduction" class="primary" disabled>Generate full video</button>
+            <button id="startProduction" class="primary" disabled>Generate 20-second pilot</button>
           </div>
+          <section id="pilotReview" hidden>
+            <h3>Review the rendered pilot</h3>
+            <video id="pilotPreview" controls preload="metadata"></video>
+            <p id="pilotValidation" class="help"></p>
+            <label class="approval"><input id="approvePilotQuality" type="checkbox" /> I reviewed the rendered pilot and approve its character movement, identity continuity, emotional expression, and narrative coherence.</label>
+            <button id="approvePilot" class="primary" disabled>Approve quality and estimate the full production</button>
+          </section>
           <div id="storyboard" class="storyboard"></div>
         </article>
 

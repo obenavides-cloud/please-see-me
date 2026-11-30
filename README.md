@@ -1,84 +1,38 @@
 # Please See Me Studio
 
-Panel de producción para crear un videoclip animado a partir de una canción, una imagen de referencia, un concepto narrativo y letras bilingües. El backend prepara un storyboard, reanuda el Pod existente, comprueba los modelos persistentes, genera escenas animadas con Wan 2.2, ensambla el MP4 y solicita el apagado del Pod.
+Studio turns a song, character image, story concept, and bilingual lyrics into a reviewed animated-video production. The application first renders a four-scene, approximately 20-second pilot. Full-length generation stays blocked until a person reviews the actual pilot and approves its visual quality and the full-production cost estimate.
 
-## Ejecutar localmente
+## Production setup
 
-Requisitos: Node.js 20.6 o posterior, FFmpeg y ffprobe.
+Deploy the Node backend with [persistent storage, private credentials, the offline lyric aligner, and a separately hosted Runpod watchdog](docs/deployment.md). The application fails closed before any paid Pod start if the aligner or independent watchdog is unavailable.
 
-```bash
-npm install
-install -m 600 .env.example .env
-npm run build
-npm start
-```
+The backend's `DATA_DIR` must be a persistent writable volume. It stores uploads, pilot/final MP4s, subtitles, production state, and usage records. The user-facing production flow runs entirely in the browser; end users do not need JupyterLab or shell commands.
 
-Abrir <http://localhost:3000>. `npm start` carga `.env` desde el servidor; el navegador no recibe secretos. Nunca enviar `.env` a GitHub.
+Runpod ComfyUI access must be reachable from the backend at the Pod's HTTPS port-8188 proxy. On each approved start, Studio uses authenticated Runpod Pod exec to idempotently link the existing files under `/workspace/psm-models`, start or restart ComfyUI if needed, and verify model discovery. It does not download Wan weights.
 
-Añadir `RUNPOD_API_KEY` y `RUNPOD_POD_ID` directamente en `.env` con el editor local. No pegarlos en el chat, terminal compartida, capturas ni archivos versionados. El ID también se puede copiar desde los detalles del Pod existente en RunPod. La clave API nunca se devuelve desde el backend.
+## Production flow
 
-## Configuración
+1. Upload a song (at least 19.8 seconds), one reference image, a story concept, and corresponding English/Spanish lyric lines.
+2. Studio aligns the sung source-language words with the cached local WhisperX forced aligner, builds four narratively distinct Wan 2.2 scenes, and shows an estimate.
+3. Explicit cost approval starts the existing Pod only after the external watchdog has authenticated against Runpod and durably accepted its shutdown deadline.
+4. The pilot chains the final frame of each scene into the next scene, exports a roughly 20-second preview, and requests verified Pod shutdown.
+5. Review the real preview for movement, identity continuity, expression, and narrative coherence. Explicit quality approval then prepares the full-length storyboard and reuses the four reviewed pilot scenes.
+6. Approve the new full-length estimate to render the remaining scenes, assemble the song, and export a 1920×1080 MP4 with bilingual karaoke subtitles and separate SRT tracks.
 
-Completar `.env` localmente. Variables leídas por backend/scripts:
+English or Spanish source-language words are forced-aligned to the supplied lyrics. The translated subtitle line shares that vocal phrase's timing; individual translated words are paced across the phrase because translated words are not present in the source audio. No visual quality is inferred from mock tests.
 
-| Variable | Necesaria para | Valor inicial / descripción |
-| --- | --- | --- |
-| `PORT` | Servidor web | `3000` |
-| `PUBLIC_BASE_URL` | Monitor externo de apagado | URL alcanzable desde la máquina del monitor |
-| `RUNPOD_API_KEY` | Consultar/reanudar/detener RunPod | Secreto privado |
-| `RUNPOD_POD_ID` | Controlar el Pod existente | ID del Pod a controlar |
-| `RUNPOD_BILLING_APPROVED` | Habilitar inicio pagado | `false`; cambiar a `true` solo con aprobación |
-| `RUNPOD_GPU_RATE_USD` | Presupuestar y calcular coste real | Precio/hora confirmado para ese Pod |
-| `RUNPOD_MAX_BUDGET_USD` | Tope acumulado de gasto | `6`; el código no permite exceder US$6 |
-| `RUNPOD_ESTIMATED_SECONDS_PER_SCENE` | Estimar el render | `300` segundos; ajustar con mediciones reales |
-| `RUNPOD_STARTUP_ESTIMATE_SECONDS` | Estimar arranque y carga de modelos | `300` segundos |
-| `RUNPOD_AUTO_STOP_TOKEN` | Autorizar al monitor de apagado | Token aleatorio, privado |
-| `COMFYUI_URL` | Conectar el backend a ComfyUI | Opcional; si se deja vacío, usa `https://<RUNPOD_POD_ID>-8188.proxy.runpod.net` |
-| `COMFYUI_API_KEY` | Autenticar ComfyUI si está protegido | Opcional |
-| `COMFY_STARTUP_TIMEOUT_MS` | Esperar a que ComfyUI esté listo | `300000` |
-| `COMFY_POLL_INTERVAL_MS` | Consultar el progreso de ComfyUI | `4000` |
+## Budget and measured estimates
 
-Para RunPod, `COMFYUI_URL` usa el proxy HTTPS del puerto 8188 del Pod existente, accesible desde el servidor backend. Al reanudar el Pod, el backend espera que ComfyUI arranque en el contenedor y comprueba su API; no ejecuta comandos Jupyter ni descarga modelos. La comprobación de `object_info` requiere que los tres modelos existentes sean visibles para ComfyUI desde su configuración de rutas de modelos. Si falta un peso o nodo, la producción falla explícitamente y apaga el Pod.
+`RUNPOD_MAX_BUDGET_USD` is a configurable cumulative hard limit; the default is US$10. US$10–15 are possible settings, not spending authorization. The UI requires explicit estimate approval and the server reserves a shutdown margin. An independent watchdog on a different host stops the configured Pod directly through Runpod's REST API when the deadline is reached. If it is unhealthy, unreachable, or not configured on a distinct host, paid starts are blocked.
 
-`.env` y `.env.*` están excluidos por `.gitignore`; `.env.example` contiene solo nombres/valores no secretos. Confírmalo con `git check-ignore -v .env`.
+The first estimate uses the observed initial render baseline of 660 seconds per scene and a configurable startup allowance. After the pilot, scene-time estimates use the measured P90 from completed renders plus a 25% retry reserve. Later startups use measured startup time. The estimate is not a guarantee; the configured budget deadline remains the maximum.
 
-## RunPod: consentimiento y presupuesto
-
-- El arranque pagado permanece bloqueado salvo que `RUNPOD_BILLING_APPROVED=true` **y** la petición incluya confirmación explícita. La UI también requiere confirmación.
-- Solo reanuda `RUNPOD_POD_ID`; no crea Pods ni modifica sus recursos.
-- Antes de reanudar, estima el tiempo por escena configurado, el coste, el presupuesto restante y el margen de apagado. Una sesión activa impide otro inicio.
-- El límite acumulado absoluto es US$6, aunque se intente configurar un valor superior. Se registra coste estimado según el precio/hora y el tiempo desde inicio hasta apagado.
-- La sesión persiste su fecha límite en `data/runpod-session.json` (ignorado por Git).
-- El backend comprueba la fecha límite cada 15 segundos, detiene el Pod al finalizar o fallar una producción y confirma el estado detenido antes de registrar el coste.
-- El endpoint `POST /api/runpod/auto-stop` permite un monitor externo autenticado con `X-Auto-Stop-Token`.
-
-### Monitor externo opcional
-
-Para añadir una comprobación periódica desde un scheduler externo, configurar `PUBLIC_BASE_URL` y `RUNPOD_AUTO_STOP_TOKEN`, y programar `scripts/auto-stop.sh` cada minuto:
-
-```cron
-* * * * * cd /ruta/please-see-me && ./scripts/auto-stop.sh >> data/auto-stop.log 2>&1
-```
-
-El script llama al backend; no puede detener el Pod si el backend y su host están fuera de servicio. El backend activo reserva dos minutos de margen y aplica el mismo límite de presupuesto. Para tolerancia a una caída completa del host, se necesita un monitor externo que llame directamente a RunPod.
-
-No habilitar el inicio pagado ni iniciar recursos hasta comprobar el precio exacto, el monitor y el saldo. No se hacen recargas ni se crean suscripciones.
-
-## Producción desde la interfaz
-
-1. En la interfaz, subir el audio final y una imagen JPEG, PNG o WebP; añadir el concepto, detalles de personaje opcionales y letras en inglés y español, con una frase por línea.
-2. Studio calcula la duración y prepara una escena por cada 5,04 segundos. Los prompts recorren un arco visual, usan los momentos de la letra y repiten la misma imagen y descripción para mantener la continuidad del personaje.
-3. Revisar el storyboard y el coste estimado. La producción pagada solo empieza con `RUNPOD_BILLING_APPROVED=true` y aprobación explícita en la interfaz.
-4. Studio reanuda el Pod configurado, espera la API de ComfyUI, valida los pesos/nodos y envía la secuencia Wan 2.2 TI2V 5B. Cada escena se reintenta hasta tres veces y su estado queda persistido para recuperación tras reiniciar el backend.
-5. FFmpeg concatena las escenas, ajusta a 1920×1080, añade el audio y exporta el MP4 con subtítulos bilingües quemados y dos pistas SRT descargables. Cada frase se distribuye uniformemente sobre la duración de la canción y el resaltado karaoke distribuye el tiempo por palabra; no se realiza reconocimiento de voz ni alineación fonética automática.
-6. Después de guardar y validar el resultado, Studio solicita detener el Pod y confirma el estado detenido. También hay un watchdog de presupuesto mientras el backend está activo.
-
-La configuración del workflow validado está en [docs/workflow-selection.md](docs/workflow-selection.md). Las pruebas automatizadas simulan RunPod y ComfyUI localmente; no reanudan ni cobran el Pod real.
-
-## Desarrollo y pruebas
+## Offline validation
 
 ```bash
-npm run dev
+npm ci
 npm test
 npm run build
 ```
+
+Tests use local mocked Runpod and ComfyUI services, including a simulated cold ComfyUI start, external watchdog shutdown, pilot quality approval, scene reuse, and final export. They do not call or start the real Pod.

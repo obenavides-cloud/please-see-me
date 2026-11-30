@@ -1,8 +1,11 @@
 .env
 .env.*
 !.env.example
+__pycache__/
+*.py[cod]
 node_modules/
 dist/
+watchdog-data/
 data/results/*
 data/uploads/
 data/jobs.json

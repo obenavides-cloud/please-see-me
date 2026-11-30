@@ -1,6 +1,8 @@
 let currentProductionId = null;
 let billingApproved = false;
 let hasEstimate = false;
+let currentMode = "pilot";
+let productionCanStart = false;
 let polling = false;
 let progressTerminal = false;
 
@@ -36,7 +38,10 @@ function formatDuration(seconds) {
 
 function updateStartButton() {
   document.querySelector("#startProduction").disabled =
-    !billingApproved || !hasEstimate || !document.querySelector("#approveBudget").checked;
+    !productionCanStart || !billingApproved || !hasEstimate ||
+    !document.querySelector("#approveBudget").checked;
+  document.querySelector("#approvePilot").disabled =
+    !document.querySelector("#approvePilotQuality").checked;
 }
 
 async function refreshHealth() {
@@ -45,6 +50,8 @@ async function refreshHealth() {
     billingApproved = health.billingApproved;
     document.querySelector("#health").textContent = "Server active";
     document.querySelector("#runpodApi").textContent = health.runpodConfigured ? "Configured" : "Missing credentials";
+    document.querySelector("#watchdogState").textContent =
+      health.watchdogConfigured ? "Configured; verified before paid start" : "Required before paid start";
     document.querySelector("#maxBudget").textContent = `US$${health.maxBudgetUsd.toFixed(2)}`;
     if (!billingApproved) {
       document.querySelector("#health").textContent = "Paid start disabled";
@@ -80,16 +87,36 @@ function showEstimate(estimate, error) {
   element.innerHTML = `
     <strong>Estimated GPU cost: US$${estimate.estimatedCostUsd.toFixed(2)}</strong>
     <span>${estimate.sceneCount} scenes · ${Math.ceil(estimate.estimatedGpuSeconds / 60)} estimated GPU minutes · US$${estimate.hourlyRateUsd.toFixed(2)}/hour</span>
-    <span>Budget remaining before approval: US$${estimate.remainingUsd.toFixed(2)} (limit US$${estimate.budgetLimitUsd.toFixed(2)})</span>
-    <small>Estimate includes a two-minute shutdown margin. Actual render time can vary; the server enforces the approved budget deadline.</small>`;
+    <span>Budget remaining before approval: US$${estimate.remainingUsd.toFixed(2)} (configurable limit US$${estimate.budgetLimitUsd.toFixed(2)})</span>
+    <small>${escapeHtml(estimate.timingBasis)} · ${estimate.retryReserveFactor}× retry allowance · includes startup and shutdown margin. Actual cost can vary; the approved budget is enforced by a separately hosted watchdog.</small>`;
   updateStartButton();
 }
 
 function showStoryboard(production) {
   document.querySelector("#productionPanel").hidden = false;
+  currentMode = production.mode || "pilot";
+  productionCanStart = production.status === "prepared";
+  const isPilotReview = production.status === "quality-review";
+  document.querySelector("#budgetApproval").hidden = !productionCanStart;
+  document.querySelector("#startProduction").hidden = !productionCanStart;
+  document.querySelector("#startProduction").textContent =
+    currentMode === "pilot" ? "Generate 20-second pilot" : "Generate full video";
+  const pilotReview = document.querySelector("#pilotReview");
+  pilotReview.hidden = !production.pilotOutput;
+  document.querySelector("#approvePilotQuality").closest("label").hidden = !isPilotReview;
+  document.querySelector("#approvePilot").hidden = !isPilotReview;
+  if (production.pilotOutput) {
+    const preview = document.querySelector("#pilotPreview");
+    if (preview.getAttribute("src") !== production.pilotOutput) preview.src = production.pilotOutput;
+    const validation = production.pilotValidation;
+    document.querySelector("#pilotValidation").textContent = validation
+      ? `${validation.duration.toFixed(2)} seconds · ${validation.width}×${validation.height} · song excerpt with burned-in lyrics. Judge visual quality from this real rendered clip.`
+      : "Pilot preview is available.";
+  }
+  if (!isPilotReview) document.querySelector("#approvePilotQuality").checked = false;
   document.querySelector("#productionSummary").innerHTML =
-    `<p>${formatDuration(production.duration)} song · ${production.scenes.length} generated animated scenes · ` +
-    `reference image reused for every scene</p>`;
+    `<p>${formatDuration(production.songDuration || production.duration)} song · ${production.scenes.length} generated animated scenes · ` +
+    `scene-to-scene reference frames preserve character continuity · ${currentMode === "pilot" ? "pilot" : "full production"}</p>`;
   document.querySelector("#storyboard").innerHTML = production.scenes.map((scene) => `
     <details class="storyboard-scene">
       <summary>Scene ${scene.index} · ${formatDuration(scene.startSeconds)}–${formatDuration(scene.endSeconds)} · ${escapeHtml(scene.lyricEnglish)}</summary>
@@ -102,7 +129,8 @@ function showStoryboard(production) {
 }
 
 function renderProgress(production) {
-  progressTerminal = production.status === "completed" || production.status === "failed";
+  progressTerminal = ["quality-review", "completed", "failed"].includes(production.status);
+  productionCanStart = production.status === "prepared";
   document.querySelector("#productionProgress").textContent =
     `${production.status.toUpperCase()} · ${production.progressMessage || production.phase || ""} · ` +
     `${production.completedScenes || 0}/${production.totalScenes || production.scenes.length} scenes`;
@@ -117,6 +145,9 @@ function renderProgress(production) {
       <td>${scene.attempts || 0}</td>
     </tr>`).join("");
   const output = document.querySelector("#finalOutput");
+  if (production.status === "quality-review" && production.pilotOutput) {
+    output.innerHTML = `<a class="button-link" href="${escapeHtml(production.pilotOutput)}" download>Download pilot preview</a>`;
+  } else
   if (production.status === "completed" && production.output) {
     output.innerHTML = `
       <a class="button-link primary" href="${escapeHtml(production.output)}" download>Download 1080p MP4</a>
@@ -124,6 +155,7 @@ function renderProgress(production) {
       <a class="button-link" href="${escapeHtml(production.subtitlesSpanish)}" download>Spanish SRT</a>
       <span>${production.validation.duration.toFixed(2)} seconds · ${production.validation.width}×${production.validation.height} · song audio included · GPU stopped</span>`;
   }
+  updateStartButton();
 }
 
 async function loadProduction(id) {
@@ -170,6 +202,27 @@ document.querySelector("#productionForm").addEventListener("submit", async (even
 });
 
 document.querySelector("#approveBudget").addEventListener("change", updateStartButton);
+document.querySelector("#approvePilotQuality").addEventListener("change", updateStartButton);
+
+document.querySelector("#approvePilot").addEventListener("click", async () => {
+  const button = document.querySelector("#approvePilot");
+  button.disabled = true;
+  try {
+    const result = await api(`/api/production/${encodeURIComponent(currentProductionId)}/approve-quality`, {
+      method: "POST",
+      body: JSON.stringify({ qualityApproved: true })
+    });
+    document.querySelector("#approveBudget").checked = false;
+    showStoryboard(result.production);
+    showEstimate(result.estimate, result.estimateError);
+    document.querySelector("#prepareMessage").textContent =
+      "Pilot quality approved. Review the full-production estimate, then explicitly approve its budget.";
+  } catch (error) {
+    document.querySelector("#estimateError").hidden = false;
+    document.querySelector("#estimateError").textContent = error.message;
+    button.disabled = false;
+  }
+});
 
 document.querySelector("#startProduction").addEventListener("click", async () => {
   const button = document.querySelector("#startProduction");
@@ -180,6 +233,7 @@ document.querySelector("#startProduction").addEventListener("click", async () =>
       body: JSON.stringify({ approved: true })
     });
     showStoryboard(result.production);
+    document.querySelector("#approveBudget").checked = false;
     await refreshPods();
   } catch (error) {
     document.querySelector("#estimateError").hidden = false;

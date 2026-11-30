@@ -1,17 +1,18 @@
-import { ABSOLUTE_MAX_BUDGET_USD } from "./budget.js";
+import { DEFAULT_MAX_BUDGET_USD } from "./budget.js";
 
 export function publicConfig() {
-  const configuredBudgetUsd = Number(process.env.RUNPOD_MAX_BUDGET_USD || ABSOLUTE_MAX_BUDGET_USD);
+  const configuredBudgetUsd = Number(process.env.RUNPOD_MAX_BUDGET_USD || DEFAULT_MAX_BUDGET_USD);
   return {
     runpodConfigured: Boolean(process.env.RUNPOD_API_KEY),
+    watchdogConfigured: Boolean(process.env.RUNPOD_WATCHDOG_URL && process.env.RUNPOD_WATCHDOG_TOKEN),
     podConfigured: Boolean(process.env.RUNPOD_POD_ID),
     billingApproved: process.env.RUNPOD_BILLING_APPROVED === "true",
     comfyConfigured: Boolean(process.env.COMFYUI_URL || process.env.RUNPOD_POD_ID),
     gpuRateUsd: Number(process.env.RUNPOD_GPU_RATE_USD || 0),
-    estimatedSecondsPerScene: Number(process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE || 300),
+    estimatedSecondsPerScene: Number(process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE || 660),
     startupEstimateSeconds: Number(process.env.RUNPOD_STARTUP_ESTIMATE_SECONDS || 300),
     maxBudgetUsd: Number.isFinite(configuredBudgetUsd) && configuredBudgetUsd > 0
-      ? Math.min(configuredBudgetUsd, ABSOLUTE_MAX_BUDGET_USD)
-      : ABSOLUTE_MAX_BUDGET_USD
+      ? configuredBudgetUsd
+      : DEFAULT_MAX_BUDGET_USD
   };
 }

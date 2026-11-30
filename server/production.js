@@ -5,6 +5,7 @@ export const SCENE_SECONDS = 121 / 24;
 export const SCENE_WIDTH = 832;
 export const SCENE_HEIGHT = 480;
 export const SCENE_FRAMES = 121;
+export const PILOT_SCENE_COUNT = 4;
 
 const sceneBeats = [
   "Establish the setting with a gentle camera push-in and a quiet, observant gesture.",
@@ -43,6 +44,9 @@ export function createStoryboard({
 
   const english = lyricLines(lyricsEnglish, "English");
   const spanish = lyricLines(lyricsSpanish, "Spanish");
+  if (english.length !== spanish.length) {
+    throw new Error("English and Spanish lyrics must contain the same number of corresponding lines");
+  }
   const count = Math.ceil(duration / SCENE_SECONDS);
   if (count > 180) throw new Error("This production would require more than 180 generated scenes");
 
@@ -74,6 +78,26 @@ export function createStoryboard({
   });
 
   return { scenes, seedBase };
+}
+
+export function createPilotStoryboard(input) {
+  if (!Number.isFinite(input.duration) || input.duration < 19.8) {
+    throw new Error("The song must be at least 19.8 seconds long to create a four-scene quality pilot");
+  }
+  const storyboard = createStoryboard(input);
+  if (storyboard.scenes.length < PILOT_SCENE_COUNT) {
+    throw new Error("The song must be at least 20 seconds long to create a four-scene quality pilot");
+  }
+  return {
+    ...storyboard,
+    scenes: storyboard.scenes.slice(0, PILOT_SCENE_COUNT).map((scene, index) => ({
+      ...scene,
+      index: index + 1,
+      fullSceneIndex: scene.index,
+      startSeconds: Number((index * SCENE_SECONDS).toFixed(3)),
+      endSeconds: Number(((index + 1) * SCENE_SECONDS).toFixed(3))
+    }))
+  };
 }
 
 export function createWanWorkflow({

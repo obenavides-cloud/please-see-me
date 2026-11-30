@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createStoryboard, createWanWorkflow, SCENE_FRAMES, SCENE_SECONDS } from "../server/production.js";
+import {
+  createPilotStoryboard,
+  createStoryboard,
+  createWanWorkflow,
+  SCENE_FRAMES,
+  SCENE_SECONDS
+} from "../server/production.js";
 
 test("storyboard derives ordered scenes from the song duration and bilingual lyric lines", () => {
   const storyboard = createStoryboard({
@@ -29,6 +35,27 @@ test("storyboard rejects missing bilingual lyrics and clips requiring excessive 
   };
   assert.throws(() => createStoryboard({ ...input, lyricsEnglish: "" }), /English lyrics are required/);
   assert.throws(() => createStoryboard({ ...input, duration: 901 }), /15 minutes/);
+  assert.throws(() => createStoryboard({ ...input, lyricsSpanish: "Una frase\nOtra" }), /same number/);
+});
+
+test("pilot contains four distinct ordered scenes and rejects songs too short for review", () => {
+  const pilot = createPilotStoryboard({
+    id: "pilot-test",
+    duration: 278,
+    concept: "A character finds courage and friendship",
+    lyricsEnglish: "I walk alone\nA light begins to shine\nI meet a friend\nWe find our way",
+    lyricsSpanish: "Camino solo\nBrilla una luz\nConozco un amigo\nHallamos el camino"
+  });
+  assert.equal(pilot.scenes.length, 4);
+  assert.deepEqual(pilot.scenes.map((scene) => scene.fullSceneIndex), [1, 2, 3, 4]);
+  assert.equal(new Set(pilot.scenes.map((scene) => scene.prompt)).size, 4);
+  assert.throws(() => createPilotStoryboard({
+    id: "short-pilot",
+    duration: 10,
+    concept: "A short story",
+    lyricsEnglish: "A line",
+    lyricsSpanish: "Una frase"
+  }), /at least 19.8 seconds/);
 });
 
 test("Wan workflow matches the validated 5B I2V settings and reference image input", () => {

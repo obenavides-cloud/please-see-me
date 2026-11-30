@@ -1,29 +1,35 @@
-# Workflow Wan 2.2 para 24 GB VRAM
+# Wan 2.2 TI2V 5B workflow
 
-## Workflow seleccionado y compatibilidad
+Studio builds an API-format ComfyUI graph for Wan 2.2 TI2V 5B and validates the graph against the live `object_info` schema before every submission.
 
-Workflow oficial: [Wan2.2 TI2V 5B de Comfy-Org](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_wan2_2_5B_ti2v.json), documentado en el [tutorial de Wan2.2](https://docs.comfy.org/tutorials/video/wan/wan2_2). El workflow usa generación I2V real. Studio construye el prompt API y comprueba la disponibilidad de los modelos y nodos mediante `object_info`; no requiere subir ni exportar un JSON de workflow.
+## Persistent model bootstrap
 
-Modelos que Studio espera ver en ComfyUI, ya instalados en el almacenamiento persistente:
+Required files are detected under `PSM_MODELS_DIR` (default `/workspace/psm-models`):
 
-- `wan2.2_ti2v_5B_fp16.safetensors` mediante `UNETLoader`.
-- `umt5_xxl_fp8_e4m3fn_scaled.safetensors` mediante `CLIPLoader` con tipo `wan`.
-- `wan2.2_vae.safetensors` mediante `VAELoader`.
+- `wan2.2_ti2v_5B_fp16.safetensors` → ComfyUI `diffusion_models` / `unet`.
+- `umt5_xxl_fp8_e4m3fn_scaled.safetensors` → `text_encoders` / `clip`.
+- `wan2.2_vae.safetensors` → `vae`.
 
-Si un peso o nodo no aparece, la producción se detiene con un error. No hay un paso automático de descarga: se preservan los archivos existentes en `/workspace/psm-models`.
+The authenticated Runpod Pod exec bootstrap creates symlinks only when the target names are absent, leaves existing files untouched, verifies model visibility, and starts or restarts ComfyUI when needed. Missing persistent weights stop production with an explicit error; no Wan model download is attempted.
 
-## Ajustes por escena
+## Validated scene settings
 
-| Nodo | Ajuste |
+| Node | Setting |
 | --- | --- |
-| `Wan22ImageToVideoLatent` | uploaded reference image, 832×480, 121 frames, batch size 1 |
+| `Wan22ImageToVideoLatent` | Scene reference frame, 832×480, 121 frames, batch size 1 |
 | `ModelSamplingSD3` | shift 8 |
 | `KSampler` | 20 steps, CFG 5, `uni_pc`, `simple`, denoise 1 |
 | `CreateVideo` | 24 fps |
-| `SaveVideo` | ComfyUI `auto` format/codec, which selects MP4 for this workflow |
+| `SaveVideo` | `mp4` |
 
-La misma imagen y la descripción opcional del personaje se usan en cada escena. Los prompts varían según el momento de la letra y un arco visual de ocho partes. Esto favorece la continuidad, pero no garantiza una identidad idéntica entre clips generados por separado.
+The four-scene pilot uses distinct narrative beats. Each scene after the first uses the prior scene's final frame as its image reference; full production begins from the approved pilot scenes and continues the frame chain. This improves continuity but cannot guarantee a visually identical character across independently sampled clips. Only human review of the rendered pilot can assess actual movement, identity, expression, and narrative quality.
 
-Las escenas se validan como MP4 de 832×480. Después, FFmpeg las escala y rellena a 1920×1080, añade la canción, quema subtítulos karaoke bilingües e incluye pistas SRT en inglés y español. Las frases se distribuyen uniformemente sobre la duración completa de la canción y el resaltado de palabras se distribuye dentro de cada frase. La sincronización se basa en la duración, no en transcripción vocal ni alineación fonética.
+## Audio, lyrics, and export
 
-El tiempo de GPU configurado por escena es una estimación, no una garantía medida. La producción se rechaza si el cálculo, incluido el margen de apagado, supera el presupuesto restante. El límite absoluto de gasto de US$6 se aplica usando los costes acumulados de las sesiones.
+WhisperX forced-aligns source-language lyric words on the backend host using an already cached aligner model in offline mode. The bilingual translation uses the same aligned phrase interval; translated words are paced within that interval, not phoneme-aligned. If alignment is unavailable or incomplete, preparation fails before a paid Pod start rather than inventing timing.
+
+FFmpeg assembles the scenes, trims the pilot to the song excerpt (or the full production to the uploaded song duration), scales/pads to 1920×1080, mixes in the original audio, burns karaoke lyrics, and embeds English and Spanish SRT subtitle tracks. The application validates video dimensions, duration, and the final audio stream before reporting export success.
+
+## Cost estimates
+
+The initial estimate uses the observed first successful render baseline of 660 seconds per scene, configurable startup allowance, and a 25% retry reserve. Subsequent estimates use the measured P90 of completed scene durations and measured startup time. The budget is cumulative and configurable through `RUNPOD_MAX_BUDGET_USD`; estimate approval is separate from authorizing the maximum. A separately hosted watchdog must acknowledge the shutdown schedule before any paid Pod start.

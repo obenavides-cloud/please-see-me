@@ -20,10 +20,12 @@ import {
   saveProduction
 } from "./store.js";
 import { probeVideo, concatVideos, normalizeVideo, validateImage, validateVideo } from "./video.js";
-import { ABSOLUTE_MAX_BUDGET_USD, getBudget, getStopAt } from "./budget.js";
-import { createStoryboard } from "./production.js";
-import { beginProduction, estimateProduction, resumeActiveProductions } from "./production-runner.js";
+import { DEFAULT_MAX_BUDGET_USD, getBudget, getStopAt } from "./budget.js";
+import { createPilotStoryboard, SCENE_SECONDS } from "./production.js";
+import { approvePilotQuality, beginProduction, estimateProduction, resumeActiveProductions } from "./production-runner.js";
 import { finishRunpodSession, stopRunpodSessionIfDue } from "./runpod-session.js";
+import { scheduleWatchdogSession } from "./watchdog-client.js";
+import { alignBilingualLyrics } from "./lyrics.js";
 
 const port = Number(process.env.PORT || 3000);
 const audioTypes = new Map([
@@ -55,6 +57,7 @@ function publicProduction(production) {
     referenceFile: _referenceFile,
     referenceMimeType: _referenceMimeType,
     seedBase: _seedBase,
+    lyricTimings: _lyricTimings,
     ...publicData
   } = production;
   return publicData;
@@ -92,7 +95,7 @@ export function createApp() {
     let budget;
     let stopAt;
     try {
-      budget = getBudget(Number(process.env.RUNPOD_MAX_BUDGET_USD || ABSOLUTE_MAX_BUDGET_USD), getCosts());
+      budget = getBudget(Number(process.env.RUNPOD_MAX_BUDGET_USD || DEFAULT_MAX_BUDGET_USD), getCosts());
       stopAt = getStopAt(startedAt, budget.remainingUsd, hourlyRateUsd);
     } catch (error) {
       return res.status(403).json({ error: error.message });
@@ -100,21 +103,25 @@ export function createApp() {
 
     const session = {
       podId,
+      productionId: `manual-${crypto.randomUUID()}`,
       startedAt,
       stopAt,
       hourlyRateUsd,
       budgetLimitUsd: budget.maxBudgetUsd
     };
-    saveRunpodSession(session);
     try {
+      await scheduleWatchdogSession(session);
+      saveRunpodSession(session);
       const pod = await resumePod(podId);
       res.json({ ...pod, autoStopAt: stopAt, budgetLimitUsd: budget.maxBudgetUsd });
     } catch (error) {
-      saveRunpodSession({ ...session, stopAt: new Date().toISOString(), lastStartError: error.message });
-      try {
-        await finishRunpodSession();
-      } catch (stopError) {
-        console.error(`RunPod cleanup after failed start also failed: ${stopError.message}`);
+      if (getRunpodSession()) {
+        saveRunpodSession({ ...session, stopAt: new Date().toISOString(), lastStartError: error.message });
+        try {
+          await finishRunpodSession();
+        } catch (stopError) {
+          console.error(`Runpod cleanup after failed start also failed: ${stopError.message}`);
+        }
       }
       res.status(502).json({ error: error.message, autoStopRetryScheduled: Boolean(getRunpodSession()) });
     }
@@ -132,18 +139,6 @@ export function createApp() {
         return res.json(await finishRunpodSession());
       }
       res.json(await stopPod(podId));
-    } catch (error) {
-      res.status(502).json({ error: error.message });
-    }
-  });
-
-  app.post("/api/runpod/auto-stop", async (req, res) => {
-    const token = process.env.RUNPOD_AUTO_STOP_TOKEN;
-    if (!token || req.headers["x-auto-stop-token"] !== token) {
-      return res.status(403).json({ error: "Invalid independent auto-stop token" });
-    }
-    try {
-      res.json(await stopRunpodSessionIfDue());
     } catch (error) {
       res.status(502).json({ error: error.message });
     }
@@ -265,13 +260,21 @@ export function createApp() {
         throw new Error("Song duration must be between 1 second and 15 minutes");
       }
 
-      const storyboard = createStoryboard({
+      const storyboard = createPilotStoryboard({
         id,
         duration,
         concept: req.body?.concept,
         characterDescription: req.body?.characterDescription,
         lyricsEnglish: req.body?.lyricsEnglish,
         lyricsSpanish: req.body?.lyricsSpanish
+      });
+      const lyricsEnglish = String(req.body.lyricsEnglish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const lyricsSpanish = String(req.body.lyricsSpanish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const lyricTimings = await alignBilingualLyrics({
+        audio: tempSong,
+        english: lyricsEnglish,
+        spanish: lyricsSpanish,
+        duration
       });
       await fs.writeFile(tempReference, reference.buffer);
       await validateImage(tempReference);
@@ -287,8 +290,12 @@ export function createApp() {
         duration,
         concept: String(req.body.concept).trim(),
         characterDescription: String(req.body.characterDescription || "").trim(),
-        lyricsEnglish: String(req.body.lyricsEnglish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
-        lyricsSpanish: String(req.body.lyricsSpanish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+        mode: "pilot",
+        songDuration: duration,
+        duration: Math.min(duration, SCENE_SECONDS * 4),
+        lyricsEnglish,
+        lyricsSpanish,
+        lyricTimings,
         songFile,
         songMimeType: song.mimetype,
         referenceFile,
@@ -302,7 +309,7 @@ export function createApp() {
         })),
         completedScenes: 0,
         totalScenes: storyboard.scenes.length,
-        progressMessage: "Storyboard prepared; review the cost estimate before starting"
+        progressMessage: "Four-scene quality pilot prepared; review the cost estimate before starting"
       };
       saveProduction(production);
       let estimate = null;
@@ -343,12 +350,28 @@ export function createApp() {
     res.json({ production: publicProduction(production), estimate, estimateError });
   });
 
-  app.post("/api/production/:id/start", (req, res) => {
+  app.post("/api/production/:id/approve-quality", (req, res) => {
+    if (req.body?.qualityApproved !== true) {
+      return res.status(400).json({ error: "Explicit pilot quality approval is required" });
+    }
+    try {
+      const result = approvePilotQuality(req.params.id);
+      res.json({
+        production: publicProduction(result.production),
+        estimate: result.estimate,
+        estimateError: result.estimateError
+      });
+    } catch (error) {
+      res.status(409).json({ error: error.message });
+    }
+  });
+
+  app.post("/api/production/:id/start", async (req, res) => {
     if (req.body?.approved !== true) {
       return res.status(400).json({ error: "Explicit budget approval is required" });
     }
     try {
-      const production = beginProduction(req.params.id);
+      const production = await beginProduction(req.params.id);
       res.status(202).json({ production: publicProduction(production) });
     } catch (error) {
       res.status(409).json({ error: error.message });

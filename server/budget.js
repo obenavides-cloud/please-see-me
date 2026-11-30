@@ -1,15 +1,14 @@
-export const ABSOLUTE_MAX_BUDGET_USD = 6;
+export const DEFAULT_MAX_BUDGET_USD = 10;
 
 export function getBudget(maxBudgetUsd, costs) {
   if (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0) {
     throw new Error("RUNPOD_MAX_BUDGET_USD must be greater than zero");
   }
-  const enforcedMaxUsd = Math.min(maxBudgetUsd, ABSOLUTE_MAX_BUDGET_USD);
   const spentUsd = costs.reduce((total, entry) => total + Number(entry.costUsd || 0), 0);
   return {
-    maxBudgetUsd: enforcedMaxUsd,
+    maxBudgetUsd,
     spentUsd,
-    remainingUsd: Math.max(0, enforcedMaxUsd - spentUsd)
+    remainingUsd: Math.max(0, maxBudgetUsd - spentUsd)
   };
 }
 

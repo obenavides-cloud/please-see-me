@@ -45,6 +45,14 @@ export async function validateImage(file) {
   return { width: image.width, height: image.height };
 }
 
+export async function extractLastFrame(input, output) {
+  await execFileAsync("ffmpeg", [
+    "-y", "-v", "error", "-sseof", "-0.05", "-i", input,
+    "-frames:v", "1", "-update", "1", output
+  ]);
+  return validateImage(output);
+}
+
 export async function concatVideos(inputs, output) {
   if (inputs.length < 1) throw new Error("At least one input is required");
   const list = inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n");
@@ -70,30 +78,45 @@ function safeSubtitleText(value) {
   return String(value || "").replace(/[{}\r\n]/g, " ").replace(/\\/g, "\\\\").trim();
 }
 
-function karaokeText(value, durationSeconds) {
+function karaokeText(value, row, language) {
   const words = safeSubtitleText(value).split(/\s+/).filter(Boolean);
   if (!words.length) return "";
-  const weights = words.map((word) => Math.max(1, word.length));
-  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-  let allocated = 0;
-  return words.map((word, index) => {
-    const remaining = Math.max(1, Math.round(durationSeconds * 100) - allocated);
-    const units = index === words.length - 1
-      ? remaining
-      : Math.max(1, Math.round(durationSeconds * 100 * weights[index] / totalWeight));
-    allocated += units;
-    return `{\\k${units}}${word}`;
-  }).join(" ");
+  const timings = row[language];
+  if (!Array.isArray(timings) || timings.length !== words.length) {
+    throw new Error(`Missing aligned ${language} word timings for subtitle line`);
+  }
+  let cursor = row.start;
+  const karaoke = [];
+  for (const [index, word] of words.entries()) {
+    const start = Math.max(row.start, Math.min(row.end, timings[index].start));
+    const end = Math.max(start, Math.min(row.end, timings[index].end));
+    if (start > cursor) karaoke.push(`{\\k${Math.round((start - cursor) * 100)}}`);
+    karaoke.push(`{\\k${Math.max(1, Math.round((end - start) * 100))}}${word}`);
+    cursor = end;
+  }
+  return karaoke.join(" ");
 }
 
-function pairedLyrics(english, spanish, duration) {
-  const rows = Math.max(english.length, spanish.length);
-  return Array.from({ length: rows }, (_unused, index) => ({
-    start: duration * index / rows,
-    end: duration * (index + 1) / rows,
-    english: english[index] || "",
-    spanish: spanish[index] || ""
-  }));
+function pairedLyrics(english, spanish, duration, lyricTimings) {
+  if (!Array.isArray(lyricTimings) || lyricTimings.length !== english.length || english.length !== spanish.length) {
+    throw new Error("Aligned bilingual lyric timings are required for video assembly");
+  }
+  return lyricTimings.flatMap((timing, index) => {
+    const englishWords = timing.english || [];
+    const spanishWords = timing.spanish || [];
+    if (!englishWords.length || !spanishWords.length) return [];
+    const start = Math.min(...englishWords.map((word) => word.start));
+    const end = Math.min(duration, Math.max(...englishWords.map((word) => word.end)));
+    if (start >= duration || end <= start) return [];
+    return [{
+      start,
+      end,
+      english: english[index] || "",
+      spanish: spanish[index] || "",
+      englishTimings: englishWords,
+      spanishTimings: spanishWords
+    }];
+  });
 }
 
 function srtTime(seconds) {
@@ -117,18 +140,17 @@ function makeSrt(rows, language) {
   }).join("\n");
 }
 
-async function writeSubtitles(english, spanish, duration, output) {
-  const rows = pairedLyrics(english, spanish, duration);
+async function writeSubtitles(english, spanish, duration, output, lyricTimings) {
+  const rows = pairedLyrics(english, spanish, duration, lyricTimings);
   const assFile = `${output}.ass`;
   const englishFile = `${output}.en.srt`;
   const spanishFile = `${output}.es.srt`;
   const dialogue = rows.flatMap((row) => {
     const start = assTime(row.start);
     const end = assTime(row.end);
-    const lineDuration = row.end - row.start;
     return [
-      row.english && `Dialogue: 0,${start},${end},English,,0,0,0,,${karaokeText(row.english, lineDuration)}`,
-      row.spanish && `Dialogue: 0,${start},${end},Spanish,,0,0,0,,${karaokeText(row.spanish, lineDuration)}`
+      row.english && `Dialogue: 0,${start},${end},English,,0,0,0,,${karaokeText(row.english, row, "englishTimings")}`,
+      row.spanish && `Dialogue: 0,${start},${end},Spanish,,0,0,0,,${karaokeText(row.spanish, row, "spanishTimings")}`
     ].filter(Boolean);
   });
   const ass = [
@@ -157,10 +179,10 @@ async function writeSubtitles(english, spanish, duration, output) {
   return { assFile, englishFile, spanishFile };
 }
 
-export async function assembleProduction({ inputs, audio, output, lyricsEnglish, lyricsSpanish, duration }) {
+export async function assembleProduction({ inputs, audio, output, lyricsEnglish, lyricsSpanish, duration, lyricTimings }) {
   if (!inputs.length) throw new Error("At least one generated scene is required");
   const listFile = `${output}.concat.txt`;
-  const subtitles = await writeSubtitles(lyricsEnglish, lyricsSpanish, duration, output);
+  const subtitles = await writeSubtitles(lyricsEnglish, lyricsSpanish, duration, output, lyricTimings);
   const list = inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n");
   await writeFile(listFile, list);
 
@@ -173,7 +195,7 @@ export async function assembleProduction({ inputs, audio, output, lyricsEnglish,
       "-i", audio, "-i", subtitles.englishFile, "-i", subtitles.spanishFile,
       "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-map", "3:0",
       "-vf", filter,
-      "-t", String(duration), "-shortest",
+      "-t", String(duration),
       "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
       "-c:a", "aac", "-b:a", "192k", "-c:s", "mov_text",
       "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=spa",
