@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -13,50 +13,85 @@
           <p class="eyebrow">CINEMATIC AI PRODUCTION</p>
           <h1>Please See Me Studio</h1>
         </div>
-        <span id="health" class="status">Conectando...</span>
+        <span id="health" class="status">Connecting...</span>
       </header>
 
       <section class="grid">
         <article class="panel">
-          <h2>RunPod</h2>
+          <h2>RunPod safety</h2>
           <dl>
             <div><dt>API</dt><dd id="runpodApi">--</dd></div>
             <div><dt>Pod</dt><dd id="podState">--</dd></div>
-            <div><dt>Presupuesto</dt><dd>US$9.98 máximo</dd></div>
+            <div><dt>Maximum budget</dt><dd id="maxBudget">--</dd></div>
           </dl>
-          <label class="approval"><input id="approveStart" type="checkbox" /> Confirmo aprobación explícita para iniciar GPU</label>
-          <div class="actions">
-            <button id="startPod" class="primary" disabled>Iniciar Pod</button>
-            <button id="stopPod" class="danger">Apagar Pod</button>
-          </div>
+          <p class="help">The existing Pod starts only after you approve this production's estimate. It is stopped automatically after export or when its budget deadline is reached.</p>
+          <button id="stopPod" class="danger">Stop Pod now</button>
         </article>
 
         <article class="panel">
-          <h2>ComfyUI</h2>
+          <h2>Production engine</h2>
           <dl>
-            <div><dt>Estado</dt><dd id="comfyState">--</dd></div>
-            <div><dt>GPU objetivo</dt><dd>24 GB VRAM</dd></div>
-            <div><dt>Modelo objetivo</dt><dd>Wan 2.2 / 2.1 compatible</dd></div>
+            <div><dt>Workflow</dt><dd>Wan 2.2 TI2V 5B</dd></div>
+            <div><dt>Scene format</dt><dd>832 × 480 · 121 frames · 24 fps</dd></div>
+            <div><dt>Export</dt><dd>1920 × 1080 MP4</dd></div>
           </dl>
-          <button id="checkComfy">Comprobar conexión</button>
+          <p id="comfyState" class="help">ComfyUI starts with the existing Pod. Persistent model files are detected; missing files are never downloaded.</p>
+          <button id="checkComfy">Check ComfyUI</button>
         </article>
 
         <article class="panel span-2">
-          <h2>Prueba piloto · 20 segundos</h2>
-          <p>Cuatro clips reales de 5 segundos. Cada workflow debe usar generación I2V/T2V animada; nunca fotogramas estáticos.</p>
-          <div class="scene-list" id="sceneList"></div>
+          <h2>Create a video</h2>
+          <p>Upload the final song and a character reference, then provide aligned English and Spanish lyrics. The storyboard is generated automatically from the story concept, lyric moments, and visual continuity cues.</p>
+          <form id="productionForm">
+            <div class="form-grid">
+              <label>Song file
+                <input id="songFile" name="song" type="file" accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aac" required />
+              </label>
+              <label>Reference image
+                <input id="referenceFile" name="reference" type="file" accept="image/jpeg,image/png,image/webp" required />
+              </label>
+            </div>
+            <label>Story concept
+              <textarea name="concept" rows="3" maxlength="2000" placeholder="Describe the narrative arc and setting for this music video..." required></textarea>
+            </label>
+            <label>Character appearance (optional)
+              <input name="characterDescription" maxlength="1000" placeholder="Stable details that should match the reference image in every scene" />
+            </label>
+            <div class="form-grid">
+              <label>English lyrics (one line per lyric phrase)
+                <textarea name="lyricsEnglish" rows="7" placeholder="Paste the final English lyrics, one phrase per line" required></textarea>
+              </label>
+              <label>Spanish lyrics (matching lines in the same order)
+                <textarea name="lyricsSpanish" rows="7" placeholder="Paste the Spanish translation, one phrase per line" required></textarea>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="prepareProduction" class="primary" type="submit">Prepare storyboard and estimate</button>
+              <span id="prepareMessage" role="status"></span>
+            </div>
+          </form>
+        </article>
+
+        <article id="productionPanel" class="panel span-2" hidden>
+          <h2>Storyboard and cost approval</h2>
+          <div id="productionSummary"></div>
+          <div id="estimate" class="estimate"></div>
+          <p id="estimateError" class="error" hidden></p>
+          <label class="approval"><input id="approveBudget" type="checkbox" /> I approve the displayed GPU cost estimate and authorize starting the existing Pod.</label>
           <div class="actions">
-            <label class="file">Workflow JSON <input id="workflowFile" type="file" accept=".json,application/json" /></label>
-            <button id="queueScenes" class="primary">Enviar 4 escenas</button>
-            <button id="mergePilot">Unir y validar piloto</button>
+            <button id="startProduction" class="primary" disabled>Generate full video</button>
           </div>
+          <div id="storyboard" class="storyboard"></div>
         </article>
 
-        <article class="panel span-2">
-          <h2>Cola y resultados</h2>
+        <article id="progressPanel" class="panel span-2" hidden>
+          <h2>Production progress</h2>
+          <p id="productionProgress" role="status"></p>
+          <p id="productionError" class="error" hidden></p>
+          <div id="finalOutput" class="actions"></div>
           <table>
-            <thead><tr><th>Escena</th><th>Estado</th><th>Validación</th><th>Acción</th></tr></thead>
-            <tbody id="jobs"></tbody>
+            <thead><tr><th>Scene</th><th>Time</th><th>Status</th><th>Attempts</th></tr></thead>
+            <tbody id="sceneProgress"></tbody>
           </table>
         </article>
       </section>

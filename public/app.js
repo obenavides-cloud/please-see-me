@@ -1,122 +1,233 @@
-const scenePrompts = [
-  "0–5 s: 3D cinematic, Amaro, consistent face, brown hair, school clothes, walks into a school and watches other children playing. Real character animation, natural camera movement.",
-  "5–10 s: 3D cinematic, Amaro attempts to approach and join the children, who keep playing. Real gestures and social rejection emotion.",
-  "10–15 s: Close emotional 3D portrait of Amaro. Contained sadness and frustration. Real facial expression change, subtle breathing.",
-  "15–20 s: Amaro sits alone while other children play in the background. Slow cinematic camera pullback. Emotional, realistic 3D."
-];
+let currentProductionId = null;
+let billingApproved = false;
+let hasEstimate = false;
+let polling = false;
+let progressTerminal = false;
 
-const sceneList = document.querySelector("#sceneList");
-sceneList.innerHTML = scenePrompts.map((prompt, i) =>
-  `<div class="scene"><strong>Escena ${i + 1} · 5 s</strong><textarea data-scene="${i}">${prompt}</textarea></div>`
-).join("");
-
-async function api(path, options = {}) {
-  const response = await fetch(path, {
+async function api(url, options = {}) {
+  const isForm = options.body instanceof FormData;
+  const response = await fetch(url, {
     ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) }
+    headers: {
+      ...(isForm ? {} : { "Content-Type": "application/json" }),
+      ...(options.headers || {})
+    }
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
   return body;
 }
 
-async function refresh() {
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;"
+  })[char]);
+}
+
+function formatDuration(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  const remaining = Math.floor(seconds % 60);
+  return `${minutes}:${String(remaining).padStart(2, "0")}`;
+}
+
+function updateStartButton() {
+  document.querySelector("#startProduction").disabled =
+    !billingApproved || !hasEstimate || !document.querySelector("#approveBudget").checked;
+}
+
+async function refreshHealth() {
   try {
     const health = await api("/api/health");
-    document.querySelector("#health").textContent = health.ok ? "Servidor activo" : "Sin conexión";
-    document.querySelector("#runpodApi").textContent = health.runpodConfigured ? "Configurada" : "Sin clave";
-    document.querySelector("#startPod").disabled = !(health.billingApproved && document.querySelector("#approveStart").checked);
+    billingApproved = health.billingApproved;
+    document.querySelector("#health").textContent = "Server active";
+    document.querySelector("#runpodApi").textContent = health.runpodConfigured ? "Configured" : "Missing credentials";
+    document.querySelector("#maxBudget").textContent = `US$${health.maxBudgetUsd.toFixed(2)}`;
+    if (!billingApproved) {
+      document.querySelector("#health").textContent = "Paid start disabled";
+    }
+    updateStartButton();
   } catch {
-    document.querySelector("#health").textContent = "Servidor desconectado";
+    document.querySelector("#health").textContent = "Server disconnected";
   }
-  refreshJobs();
-  refreshPods();
 }
 
 async function refreshPods() {
   try {
     const pods = await api("/api/runpod/pods");
-    document.querySelector("#podState").textContent = pods.map((pod) => `${pod.name}: ${pod.desiredStatus}`).join(", ") || "Sin pods";
+    document.querySelector("#podState").textContent =
+      pods.map((pod) => `${escapeHtml(pod.name || pod.id)}: ${escapeHtml(pod.desiredStatus)}`).join(", ") || "No Pods found";
   } catch (error) {
     document.querySelector("#podState").textContent = error.message;
   }
 }
 
-async function refreshJobs() {
-  try {
-    const jobs = await api("/api/jobs");
-    document.querySelector("#jobs").innerHTML = jobs.map((job) => `
-      <tr>
-        <td>${escapeHtml(job.name)}</td>
-        <td>${job.status}</td>
-        <td>${job.validation ? `${job.validation.duration.toFixed(2)} s · ${job.validation.width}×${job.validation.height}` : "Pendiente"}</td>
-        <td>${job.output ? `<a href="${job.output}" download>Descargar</a>` : job.status === "queued" || job.status === "running" ? `<button data-poll="${job.id}">Actualizar</button>` : ""}</td>
-      </tr>
-    `).join("") || `<tr><td colspan="4">Sin trabajos</td></tr>`;
-  } catch {
-    document.querySelector("#jobs").innerHTML = `<tr><td colspan="4">Cola no disponible</td></tr>`;
+function showEstimate(estimate, error) {
+  const element = document.querySelector("#estimate");
+  const errorElement = document.querySelector("#estimateError");
+  hasEstimate = Boolean(estimate);
+  if (!estimate) {
+    element.textContent = "";
+    errorElement.hidden = !error;
+    errorElement.textContent = error || "Could not estimate production cost.";
+    updateStartButton();
+    return;
+  }
+  errorElement.hidden = true;
+  element.innerHTML = `
+    <strong>Estimated GPU cost: US$${estimate.estimatedCostUsd.toFixed(2)}</strong>
+    <span>${estimate.sceneCount} scenes · ${Math.ceil(estimate.estimatedGpuSeconds / 60)} estimated GPU minutes · US$${estimate.hourlyRateUsd.toFixed(2)}/hour</span>
+    <span>Budget remaining before approval: US$${estimate.remainingUsd.toFixed(2)} (limit US$${estimate.budgetLimitUsd.toFixed(2)})</span>
+    <small>Estimate includes a two-minute shutdown margin. Actual render time can vary; the server enforces the approved budget deadline.</small>`;
+  updateStartButton();
+}
+
+function showStoryboard(production) {
+  document.querySelector("#productionPanel").hidden = false;
+  document.querySelector("#productionSummary").innerHTML =
+    `<p>${formatDuration(production.duration)} song · ${production.scenes.length} generated animated scenes · ` +
+    `reference image reused for every scene</p>`;
+  document.querySelector("#storyboard").innerHTML = production.scenes.map((scene) => `
+    <details class="storyboard-scene">
+      <summary>Scene ${scene.index} · ${formatDuration(scene.startSeconds)}–${formatDuration(scene.endSeconds)} · ${escapeHtml(scene.lyricEnglish)}</summary>
+      <p>${escapeHtml(scene.prompt)}</p>
+      <p class="help">${escapeHtml(scene.lyricSpanish)}</p>
+    </details>`).join("");
+  currentProductionId = production.id;
+  document.querySelector("#progressPanel").hidden = false;
+  renderProgress(production);
+}
+
+function renderProgress(production) {
+  progressTerminal = production.status === "completed" || production.status === "failed";
+  document.querySelector("#productionProgress").textContent =
+    `${production.status.toUpperCase()} · ${production.progressMessage || production.phase || ""} · ` +
+    `${production.completedScenes || 0}/${production.totalScenes || production.scenes.length} scenes`;
+  const error = document.querySelector("#productionError");
+  error.hidden = !production.error;
+  error.textContent = production.error || "";
+  document.querySelector("#sceneProgress").innerHTML = production.scenes.map((scene) => `
+    <tr>
+      <td>${scene.index}</td>
+      <td>${formatDuration(scene.startSeconds)}–${formatDuration(scene.endSeconds)}</td>
+      <td>${escapeHtml(scene.status)}${scene.error ? `<div class="error">${escapeHtml(scene.error)}</div>` : ""}</td>
+      <td>${scene.attempts || 0}</td>
+    </tr>`).join("");
+  const output = document.querySelector("#finalOutput");
+  if (production.status === "completed" && production.output) {
+    output.innerHTML = `
+      <a class="button-link primary" href="${escapeHtml(production.output)}" download>Download 1080p MP4</a>
+      <a class="button-link" href="${escapeHtml(production.subtitlesEnglish)}" download>English SRT</a>
+      <a class="button-link" href="${escapeHtml(production.subtitlesSpanish)}" download>Spanish SRT</a>
+      <span>${production.validation.duration.toFixed(2)} seconds · ${production.validation.width}×${production.validation.height} · song audio included · GPU stopped</span>`;
   }
 }
 
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (char) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#039;" })[char]);
+async function loadProduction(id) {
+  const result = await api(`/api/production/${encodeURIComponent(id)}`);
+  showStoryboard(result.production);
+  showEstimate(result.estimate, result.estimateError);
+  return result.production;
 }
 
-document.querySelector("#approveStart").addEventListener("change", refresh);
-
-document.querySelector("#startPod").addEventListener("click", async () => {
+async function loadLatestProduction() {
   try {
-    await api("/api/runpod/start", { method:"POST", body: JSON.stringify({ approved:true }) });
-    alert("Solicitud de inicio enviada. No cierre esta pestaña hasta que el Pod esté activo.");
-  } catch (error) { alert(error.message); }
-  refreshPods();
+    const productions = await api("/api/productions");
+    const active = productions.find((production) =>
+      ["starting", "running", "assembling", "stopping"].includes(production.status)
+    );
+    if (active || productions.length) await loadProduction((active || productions[0]).id);
+  } catch (error) {
+    document.querySelector("#prepareMessage").textContent = `Could not restore the last production: ${error.message}`;
+  }
+}
+
+document.querySelector("#productionForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = document.querySelector("#prepareProduction");
+  const message = document.querySelector("#prepareMessage");
+  button.disabled = true;
+  message.textContent = "Checking uploads and generating storyboard...";
+  try {
+    const result = await api("/api/production/prepare", {
+      method: "POST",
+      body: new FormData(event.currentTarget)
+    });
+    showStoryboard(result.production);
+    showEstimate(result.estimate, result.estimateError);
+    progressTerminal = false;
+    message.textContent = "Storyboard ready. Review the estimate and approve before rendering.";
+    document.querySelector("#approveBudget").checked = false;
+    updateStartButton();
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#approveBudget").addEventListener("change", updateStartButton);
+
+document.querySelector("#startProduction").addEventListener("click", async () => {
+  const button = document.querySelector("#startProduction");
+  button.disabled = true;
+  try {
+    const result = await api(`/api/production/${encodeURIComponent(currentProductionId)}/start`, {
+      method: "POST",
+      body: JSON.stringify({ approved: true })
+    });
+    showStoryboard(result.production);
+    await refreshPods();
+  } catch (error) {
+    document.querySelector("#estimateError").hidden = false;
+    document.querySelector("#estimateError").textContent = error.message;
+    updateStartButton();
+  }
 });
 
 document.querySelector("#stopPod").addEventListener("click", async () => {
+  if (!confirm("Stop the configured RunPod now? This will interrupt any active production.")) return;
   try {
-    await api("/api/runpod/stop", { method:"POST", body:"{}" });
-  } catch (error) { alert(error.message); }
-  refreshPods();
+    await api("/api/runpod/stop", { method: "POST", body: JSON.stringify({}) });
+  } catch (error) {
+    alert(error.message);
+  }
+  await refreshPods();
 });
 
 document.querySelector("#checkComfy").addEventListener("click", async () => {
+  const state = document.querySelector("#comfyState");
+  state.textContent = "Checking ComfyUI...";
   try {
-    const data = await api("/api/comfy/status");
-    document.querySelector("#comfyState").textContent = `Conectado · ${data.system?.device_name || "GPU disponible"}`;
-  } catch (error) { document.querySelector("#comfyState").textContent = error.message; }
-});
-
-document.querySelector("#queueScenes").addEventListener("click", async () => {
-  const file = document.querySelector("#workflowFile").files[0];
-  if (!file) return alert("Seleccione el workflow JSON exportado desde ComfyUI.");
-  let workflow;
-  try { workflow = JSON.parse(await file.text()); } catch { return alert("El archivo no contiene JSON válido."); }
-  for (const textarea of document.querySelectorAll("[data-scene]")) {
-    const index = Number(textarea.dataset.scene);
-    try {
-      await api("/api/jobs", {
-        method:"POST",
-        body: JSON.stringify({ name:`Escena ${index + 1}`, prompt:textarea.value, workflow })
-      });
-    } catch (error) { alert(error.message); break; }
+    const result = await api("/api/comfy/status");
+    state.textContent = `Connected · ${result.system?.device_name || "GPU ready"}`;
+  } catch (error) {
+    state.textContent = error.message;
   }
-  refreshJobs();
 });
 
-document.querySelector("#mergePilot").addEventListener("click", async () => {
-  const jobs = await api("/api/jobs");
-  const four = jobs.filter((job) => /^Escena [1-4]$/.test(job.name)).slice(0, 4).map((job) => job.id);
+async function refreshProgress() {
+  if (!currentProductionId || polling || progressTerminal) return;
+  polling = true;
   try {
-    const result = await api("/api/production/merge", { method:"POST", body:JSON.stringify({ jobIds:four }) });
-    alert(`Piloto válido: ${result.validation.duration.toFixed(2)} s · 1920×1080`);
-  } catch (error) { alert(error.message); }
-});
+    const result = await api(`/api/production/${encodeURIComponent(currentProductionId)}`);
+    renderProgress(result.production);
+    if (result.production.status === "completed" || result.production.status === "failed") {
+      await refreshPods();
+    }
+  } catch {
+    // The next scheduled poll retries transient connection errors.
+  } finally {
+    polling = false;
+  }
+}
 
-document.querySelector("#jobs").addEventListener("click", async (event) => {
-  const button = event.target.closest("[data-poll]");
-  if (!button) return;
-  try { await api(`/api/jobs/${button.dataset.poll}/poll`, { method:"POST", body:"{}" }); } catch (error) { alert(error.message); }
-  refreshJobs();
-});
-
-refresh();
+document.querySelector("#approveBudget").checked = false;
+refreshHealth();
+refreshPods();
+loadLatestProduction();
+setInterval(refreshHealth, 15000);
+setInterval(refreshProgress, 3000);

@@ -1,44 +1,29 @@
-# Selección de workflow para 24 GB VRAM
+# Workflow Wan 2.2 para 24 GB VRAM
 
-## Arquitectura objetivo
+## Workflow seleccionado y compatibilidad
 
-- ComfyUI como motor de generación.
-- Wan 2.2 o Wan 2.1 como modelo de imagen-a-video.
-- 1920×1080 final.
-- Cuatro clips generados de 5 segundos, unidos con FFmpeg.
-- Referencia visual de Amaro aplicada a cada entrada.
+Workflow oficial: [Wan2.2 TI2V 5B de Comfy-Org](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_wan2_2_5B_ti2v.json), documentado en el [tutorial de Wan2.2](https://docs.comfy.org/tutorials/video/wan/wan2_2). El workflow usa generación I2V real. Studio construye el prompt API y comprueba la disponibilidad de los modelos y nodos mediante `object_info`; no requiere subir ni exportar un JSON de workflow.
 
-## Selección de GPU
+Modelos que Studio espera ver en ComfyUI, ya instalados en el almacenamiento persistente:
 
-No iniciar ningún recurso hasta comprobar el saldo, la cuota por hora y la disponibilidad de la GPU exacta.
+- `wan2.2_ti2v_5B_fp16.safetensors` mediante `UNETLoader`.
+- `umt5_xxl_fp8_e4m3fn_scaled.safetensors` mediante `CLIPLoader` con tipo `wan`.
+- `wan2.2_vae.safetensors` mediante `VAELoader`.
 
-Para VRAM de 24 GB, una configuración conservadora es preferible:
+Si un peso o nodo no aparece, la producción se detiene con un error. No hay un paso automático de descarga: se preservan los archivos existentes en `/workspace/psm-models`.
 
-1. FP8 o GGUF quantizado para pesos de texto/video.
-2. Resolución 512×512 o 832×480 por escena.
-3. Reescalado final a 1920×1080 solo después de la generación.
-4. 5 segundos a 24 fps por escena.
-5. Memoria de VAE y atención activadas mediante el mismo perfil comprobado del contenedor.
+## Ajustes por escena
 
-No se debe asumir que Wan 2.2 14B completo cabe en 24 GB. Wan 2.2 5B o una variante 14B FP8/GGUF puede ser necesaria. Se debe confirmar el archivo de modelo, el nodo y el VRAM real antes del primer render pagado.
+| Nodo | Ajuste |
+| --- | --- |
+| `Wan22ImageToVideoLatent` | uploaded reference image, 832×480, 121 frames, batch size 1 |
+| `ModelSamplingSD3` | shift 8 |
+| `KSampler` | 20 steps, CFG 5, `uni_pc`, `simple`, denoise 1 |
+| `CreateVideo` | 24 fps |
+| `SaveVideo` | ComfyUI `auto` format/codec, which selects MP4 for this workflow |
 
-## Regla de viabilidad
+La misma imagen y la descripción opcional del personaje se usan en cada escena. Los prompts varían según el momento de la letra y un arco visual de ocho partes. Esto favorece la continuidad, pero no garantiza una identidad idéntica entre clips generados por separado.
 
-Primero ejecutar una generación interna de 1 segundo o una de 5 segundos a resolución baja, solo tras habilitación explícita del gasto y del monitor. Estimar:
+Las escenas se validan como MP4 de 832×480. Después, FFmpeg las escala y rellena a 1920×1080, añade la canción, quema subtítulos karaoke bilingües e incluye pistas SRT en inglés y español. Las frases se distribuyen uniformemente sobre la duración completa de la canción y el resaltado de palabras se distribuye dentro de cada frase. La sincronización se basa en la duración, no en transcripción vocal ni alineación fonética.
 
-`coste = segundos_con_GPU / 3600 × precio_por_hora`
-
-El límite de gasto aprobado es US$6. Si cuatro escenas y pruebas superan ese límite, reducir resolución interna, cuantización o duración de pruebas. No recargar ni activar suscripciones.
-
-## Personaje consistente
-
-Usar una imagen o paquete de referencias por escena con las mismas características:
-
-- Rostro de Amaro.
-- Cabello.
-- Ropa.
-- Proporciones.
-- Entorno escolar.
-- Iluminación cinematográfica.
-
-El workflow JSON debe incluir los nodos de carga de modelo, referencia/condición de personaje, prompting, sampler, VAE y guardado MP4. La versión exacta puede variar según los custom nodes instalados.
+El tiempo de GPU configurado por escena es una estimación, no una garantía medida. La producción se rechaza si el cálculo, incluido el margen de apagado, supera el presupuesto restante. El límite absoluto de gasto de US$6 se aplica usando los costes acumulados de las sesiones.

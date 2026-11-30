@@ -1,6 +1,21 @@
 export function comfyUrl(pathname) {
-  const base = process.env.COMFYUI_URL || "http://127.0.0.1:8188";
+  const podId = process.env.RUNPOD_POD_ID;
+  const base = process.env.COMFYUI_URL ||
+    (podId ? `https://${podId}-8188.proxy.runpod.net` : "http://127.0.0.1:8188");
   return new URL(pathname, `${base.replace(/\/$/, "")}/`).toString();
+}
+
+async function comfyFetch(pathname, options = {}) {
+  const response = await fetch(comfyUrl(pathname), {
+    ...options,
+    headers: comfyHeaders(options.headers || {}),
+    signal: options.signal || AbortSignal.timeout(15000)
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error?.message || `ComfyUI HTTP ${response.status}`);
+  }
+  return response;
 }
 
 function comfyHeaders(extra = {}) {
@@ -12,27 +27,23 @@ function comfyHeaders(extra = {}) {
 }
 
 export async function getComfyStatus() {
-  const response = await fetch(comfyUrl("system_stats"), { headers: comfyHeaders() });
-  if (!response.ok) throw new Error(`ComfyUI HTTP ${response.status}`);
+  const response = await comfyFetch("system_stats");
   return response.json();
 }
 
 export async function submitPrompt(prompt) {
-  const response = await fetch(comfyUrl("prompt"), {
+  const response = await comfyFetch("prompt", {
     method: "POST",
-    headers: comfyHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ prompt })
   });
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error?.message || `ComfyUI HTTP ${response.status}`);
+  if (!body.prompt_id) throw new Error(body.error?.message || "ComfyUI did not return a prompt ID");
   return body;
 }
 
 export async function getHistory(promptId) {
-  const response = await fetch(comfyUrl(`history/${encodeURIComponent(promptId)}`), {
-    headers: comfyHeaders()
-  });
-  if (!response.ok) throw new Error(`ComfyUI HTTP ${response.status}`);
+  const response = await comfyFetch(`history/${encodeURIComponent(promptId)}`);
   return response.json();
 }
 
@@ -41,7 +52,56 @@ export async function fetchComfyFile(filename, subfolder = "", type = "output") 
   url.searchParams.set("filename", filename);
   url.searchParams.set("subfolder", subfolder);
   url.searchParams.set("type", type);
-  const response = await fetch(url, { headers: comfyHeaders() });
-  if (!response.ok) throw new Error(`ComfyUI output HTTP ${response.status}`);
+  const response = await comfyFetch(url.toString(), {
+    signal: AbortSignal.timeout(Number(process.env.COMFY_DOWNLOAD_TIMEOUT_MS || 120000))
+  });
   return Buffer.from(await response.arrayBuffer());
+}
+
+export async function uploadComfyImage(filename, data, mimeType) {
+  const form = new FormData();
+  form.append("image", new Blob([data], { type: mimeType }), filename);
+  form.append("overwrite", "1");
+  form.append("type", "input");
+  const response = await comfyFetch("upload/image", { method: "POST", body: form });
+  const body = await response.json();
+  if (!body.name) throw new Error("ComfyUI did not return the uploaded image name");
+  return body.name;
+}
+
+export async function inspectComfyModels() {
+  const response = await comfyFetch("object_info");
+  const objectInfo = await response.json();
+  const requirements = [
+    ["UNETLoader", "unet_name", "wan2.2_ti2v_5B_fp16.safetensors"],
+    ["CLIPLoader", "clip_name", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
+    ["VAELoader", "vae_name", "wan2.2_vae.safetensors"]
+  ];
+  const available = {};
+  const missing = [];
+
+  for (const [node, input, filename] of requirements) {
+    const choices = objectInfo[node]?.input?.required?.[input]?.[0];
+    available[filename] = Array.isArray(choices) ? choices : [];
+    if (!available[filename].includes(filename)) missing.push(filename);
+  }
+
+  const requiredNodes = [
+    "LoadImage",
+    "CLIPTextEncode",
+    "Wan22ImageToVideoLatent",
+    "ModelSamplingSD3",
+    "KSampler",
+    "VAEDecode",
+    "CreateVideo",
+    "SaveVideo"
+  ];
+  const missingNodes = requiredNodes.filter((node) => !objectInfo[node]);
+  return {
+    ready: missing.length === 0 && missingNodes.length === 0,
+    missing,
+    missingNodes,
+    available,
+    videoFormat: "auto"
+  };
 }

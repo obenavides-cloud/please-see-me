@@ -1,21 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const dataDir = path.resolve("data");
-fs.mkdirSync(path.join(dataDir, "results"), { recursive: true });
+function dataDir() {
+  const directory = path.resolve(process.env.DATA_DIR || "data");
+  fs.mkdirSync(path.join(directory, "results"), { recursive: true });
+  fs.mkdirSync(path.join(directory, "uploads"), { recursive: true });
+  return directory;
+}
 
 function readJson(name, fallback) {
-  const file = path.join(dataDir, name);
+  const file = path.join(dataDir(), name);
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    return fallback;
+  } catch (error) {
+    if (error.code === "ENOENT") return fallback;
+    throw error;
   }
 }
 
 function writeJson(name, value) {
-  const file = path.join(dataDir, name);
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+  const file = path.join(dataDir(), name);
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+  fs.renameSync(temporary, file);
 }
 
 export function getJobs() {
@@ -24,6 +31,23 @@ export function getJobs() {
 
 export function saveJobs(jobs) {
   writeJson("jobs.json", jobs);
+}
+
+export function getProductions() {
+  return readJson("productions.json", []);
+}
+
+export function getProduction(id) {
+  return getProductions().find((production) => production.id === id);
+}
+
+export function saveProduction(production) {
+  const productions = getProductions();
+  const index = productions.findIndex((item) => item.id === production.id);
+  if (index === -1) productions.unshift(production);
+  else productions[index] = production;
+  writeJson("productions.json", productions);
+  return production;
 }
 
 export function getCosts() {
@@ -42,7 +66,7 @@ export function getRunpodSession() {
 }
 
 export function saveRunpodSession(session) {
-  const file = path.join(dataDir, "runpod-session.json");
+  const file = path.join(dataDir(), "runpod-session.json");
   if (session === null) {
     if (fs.existsSync(file)) fs.unlinkSync(file);
     return;
