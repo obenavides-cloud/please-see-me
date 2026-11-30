@@ -70,18 +70,24 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       return;
     }
     if (request.url === "/object_info") {
+      const schema = (required) => ({ input: { required } });
       const objectInfo = {
-        UNETLoader: { input: { required: { unet_name: [[modelsAvailable ? "wan2.2_ti2v_5B_fp16.safetensors" : "another-model.safetensors"]] } } },
-        CLIPLoader: { input: { required: { clip_name: [["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]] } } },
-        VAELoader: { input: { required: { vae_name: [["wan2.2_vae.safetensors"]] } } },
-        SaveVideo: { input: { required: { format: [["auto", "video/h264-mp4"]] } } },
-        LoadImage: {},
-        CLIPTextEncode: {},
-        Wan22ImageToVideoLatent: {},
-        ModelSamplingSD3: {},
-        KSampler: {},
-        VAEDecode: {},
-        CreateVideo: {}
+        UNETLoader: schema({ unet_name: [[modelsAvailable ? "wan2.2_ti2v_5B_fp16.safetensors" : "another-model.safetensors"]], weight_dtype: [["default"]] }),
+        CLIPLoader: schema({ clip_name: [["umt5_xxl_fp8_e4m3fn_scaled.safetensors"]], type: [["wan"]], device: [["default"]] }),
+        VAELoader: schema({ vae_name: [["wan2.2_vae.safetensors"]] }),
+        SaveVideo: schema({ video: ["VIDEO"], filename_prefix: ["STRING"], format: [["auto", "mp4"]] }),
+        LoadImage: schema({ image: [["mock-reference.png"]] }),
+        CLIPTextEncode: schema({ clip: ["CLIP"], text: ["STRING"] }),
+        Wan22ImageToVideoLatent: schema({
+          vae: ["VAE"], start_image: ["IMAGE"], width: ["INT"], height: ["INT"], length: ["INT"], batch_size: ["INT"]
+        }),
+        ModelSamplingSD3: schema({ model: ["MODEL"], shift: ["FLOAT"] }),
+        KSampler: schema({
+          model: ["MODEL"], positive: ["CONDITIONING"], negative: ["CONDITIONING"], latent_image: ["LATENT"],
+          seed: ["INT"], steps: ["INT"], cfg: ["FLOAT"], sampler_name: [["uni_pc"]], scheduler: [["simple"]], denoise: ["FLOAT"]
+        }),
+        VAEDecode: schema({ samples: ["LATENT"], vae: ["VAE"] }),
+        CreateVideo: schema({ images: ["IMAGE"], fps: ["FLOAT"] })
       };
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify(objectInfo));
@@ -216,8 +222,8 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     assert.equal(production.scenes[0].attempts, 2);
     assert.deepEqual(podOperations, ["resume", "stop"]);
     assert.equal(submittedWorkflows.length, 2);
-    assert.equal(submittedWorkflows[1]["8"].inputs.start_image[0], "4");
-    assert.equal(submittedWorkflows[1]["8"].inputs.length, 121);
+    assert.equal(submittedWorkflows[1]["7"].inputs.start_image[0], "6");
+    assert.equal(submittedWorkflows[1]["7"].inputs.length, 121);
 
     const english = await fetch(`${base}${production.subtitlesEnglish}`).then((response) => response.text());
     const spanish = await fetch(`${base}${production.subtitlesSpanish}`).then((response) => response.text());

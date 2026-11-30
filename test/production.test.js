@@ -45,7 +45,7 @@ test("Wan workflow matches the validated 5B I2V settings and reference image inp
   assert.equal(byType("CLIPLoader").clip_name, "umt5_xxl_fp8_e4m3fn_scaled.safetensors");
   assert.equal(byType("CLIPLoader").type, "wan");
   assert.equal(byType("VAELoader").vae_name, "wan2.2_vae.safetensors");
-  assert.equal(byType("Wan22ImageToVideoLatent").start_image[0], "4");
+  assert.equal(byType("Wan22ImageToVideoLatent").start_image[0], "6");
   assert.equal(byType("Wan22ImageToVideoLatent").width, 832);
   assert.equal(byType("Wan22ImageToVideoLatent").height, 480);
   assert.equal(byType("Wan22ImageToVideoLatent").length, SCENE_FRAMES);
@@ -55,6 +55,5 @@ test("Wan workflow matches the validated 5B I2V settings and reference image inp
   assert.equal(byType("KSampler").sampler_name, "uni_pc");
   assert.equal(byType("KSampler").scheduler, "simple");
   assert.equal(byType("CreateVideo").fps, 24);
-  assert.equal(byType("SaveVideo").format, "auto");
-  assert.equal(byType("SaveVideo").codec, "auto");
+  assert.equal(byType("SaveVideo").format, "mp4");
 });

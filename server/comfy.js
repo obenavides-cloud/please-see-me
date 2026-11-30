@@ -1,3 +1,5 @@
+import { selectWanModels } from "./wan.js";
+
 export function comfyUrl(pathname) {
   const podId = process.env.RUNPOD_POD_ID;
   const base = process.env.COMFYUI_URL ||
@@ -69,9 +71,13 @@ export async function uploadComfyImage(filename, data, mimeType) {
   return body.name;
 }
 
+export async function getNodeInfo() {
+  const response = await comfyFetch("object_info", { signal: AbortSignal.timeout(30000) });
+  return response.json();
+}
+
 export async function inspectComfyModels() {
-  const response = await comfyFetch("object_info");
-  const objectInfo = await response.json();
+  const objectInfo = await getNodeInfo();
   const requirements = [
     ["UNETLoader", "unet_name", "wan2.2_ti2v_5B_fp16.safetensors"],
     ["CLIPLoader", "clip_name", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
@@ -97,11 +103,18 @@ export async function inspectComfyModels() {
     "SaveVideo"
   ];
   const missingNodes = requiredNodes.filter((node) => !objectInfo[node]);
+  let models = null;
+  try {
+    models = selectWanModels(objectInfo);
+  } catch {
+    // The exact missing filenames below provide the actionable diagnostic.
+  }
   return {
-    ready: missing.length === 0 && missingNodes.length === 0,
+    ready: missing.length === 0 && missingNodes.length === 0 && models !== null,
     missing,
     missingNodes,
     available,
-    videoFormat: "auto"
+    models,
+    nodeInfo: objectInfo
   };
 }

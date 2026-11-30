@@ -19,7 +19,7 @@ import {
   getProduction,
   saveProduction
 } from "./store.js";
-import { probeVideo, concatVideos, validateImage, validateVideo } from "./video.js";
+import { probeVideo, concatVideos, normalizeVideo, validateImage, validateVideo } from "./video.js";
 import { ABSOLUTE_MAX_BUDGET_USD, getBudget, getStopAt } from "./budget.js";
 import { createStoryboard } from "./production.js";
 import { beginProduction, estimateProduction, resumeActiveProductions } from "./production-runner.js";
@@ -193,22 +193,33 @@ export function createApp() {
       const entry = history[job.promptId];
       if (!entry) return res.json(job);
       const outputs = entry.outputs || {};
-      const outputFiles = Object.values(outputs).flatMap((node) => node.images || node.videos || node.gifs || []);
+      const outputFiles = Object.values(outputs).flatMap((node) => [
+        ...(node.images || []),
+        ...(node.videos || []),
+        ...(node.gifs || [])
+      ]);
       const videos = outputFiles.filter((file) => /\.(mp4|mov|webm)$/i.test(file.filename));
       if (videos.length) {
         const video = videos[0];
         const data = await fetchComfyFile(video.filename, video.subfolder || "", video.type || "output");
-        const fileName = `${job.id}-${path.basename(video.filename)}`;
+        const fileName = `${job.id}.mp4`;
         const filePath = dataPath("results", fileName);
-        await fs.writeFile(filePath, data);
-        const validation = await validateVideo(filePath);
+        const nativePath = dataPath("results", `${job.id}-native${path.extname(video.filename)}`);
+        await fs.writeFile(nativePath, data);
+        let validation;
+        try {
+          validation = await normalizeVideo(nativePath, filePath);
+        } finally {
+          await fs.unlink(nativePath).catch(() => {});
+        }
         job.status = "completed";
         job.output = `/api/results/${encodeURIComponent(fileName)}`;
         job.validation = validation;
         job.completedAt = new Date().toISOString();
       } else {
-        job.status = entry.status?.status_str === "error" ? "failed" : "running";
-        job.error = entry.status?.messages?.[0]?.[1]?.message;
+        job.status = entry.status?.status_str === "error" || entry.status?.completed ? "failed" : "running";
+        job.error = entry.status?.messages?.find((message) => message[0] === "execution_error")?.[1]?.exception_message ||
+          (job.status === "failed" ? "No video output returned by workflow" : undefined);
       }
       saveJobs(jobs);
       res.json(job);
@@ -348,7 +359,14 @@ export function createApp() {
     const ids = Array.isArray(req.body?.jobIds) ? req.body.jobIds : [];
     const jobs = getJobs();
     const selected = ids.map((id) => jobs.find((job) => job.id === id)).filter(Boolean);
-    if (selected.length !== 4) return res.status(400).json({ error: "Exactly four completed scene clips are required" });
+    if (
+      new Set(ids).size !== 4 ||
+      selected.length !== 4 ||
+      !selected[0]?.batchId ||
+      selected.some((job, index) => job.batchId !== selected[0].batchId || job.name !== `Escena ${index + 1}`)
+    ) {
+      return res.status(400).json({ error: "Exactly four completed scene clips from the same batch are required" });
+    }
     const files = [];
     try {
       for (const job of selected) {

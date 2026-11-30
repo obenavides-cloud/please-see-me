@@ -18,6 +18,7 @@ import {
   getHistory,
   fetchComfyFile
 } from "./comfy.js";
+import { validateGraphInputs } from "./wan.js";
 import { createWanWorkflow, SCENE_SECONDS } from "./production.js";
 import { assembleProduction, validateVideo } from "./video.js";
 import { finishRunpodSession } from "./runpod-session.js";
@@ -94,7 +95,7 @@ async function waitForComfyAndModels() {
     try {
       await getComfyStatus();
       const models = await inspectComfyModels();
-      if (models.missing.length || models.missingNodes.length) {
+      if (models.missing.length || models.missingNodes.length || !models.models) {
         const missing = [...models.missing, ...models.missingNodes.map((node) => `node:${node}`)];
         throw new Error(
           `ComfyUI is missing required persistent models or nodes: ${missing.join(", ")}. ` +
@@ -146,7 +147,7 @@ async function waitForScene(production, scene) {
   }
 }
 
-async function renderScene(production, scene, referenceImage, videoFormat) {
+async function renderScene(production, scene, referenceImage, models) {
   const resultFile = dataPath("results", `${production.id}-scene-${String(scene.index).padStart(3, "0")}.mp4`);
   let lastError;
 
@@ -163,8 +164,9 @@ async function renderScene(production, scene, referenceImage, videoFormat) {
           referenceImage,
           seed: production.seedBase + scene.index,
           filenamePrefix: `please-see-me/${production.id}/scene_${String(scene.index).padStart(3, "0")}`,
-          videoFormat
+          ...models.models
         });
+        validateGraphInputs(workflow, models.nodeInfo);
         const submitted = await submitPrompt(workflow);
         scene.promptId = submitted.prompt_id;
         scene.status = "running";
@@ -240,7 +242,7 @@ async function runProduction(id) {
         sceneFiles.push(dataPath("results", scene.outputFile));
         continue;
       }
-      sceneFiles.push(await renderScene(production, scene, referenceImage, models.videoFormat));
+      sceneFiles.push(await renderScene(production, scene, referenceImage, models));
     }
 
     production = getProduction(id);

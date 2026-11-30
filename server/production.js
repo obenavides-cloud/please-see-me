@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { buildWanWorkflow } from "./wan.js";
 
 export const SCENE_SECONDS = 121 / 24;
 export const SCENE_WIDTH = 832;
@@ -75,85 +76,22 @@ export function createStoryboard({
   return { scenes, seedBase };
 }
 
-export function createWanWorkflow({ prompt, referenceImage, seed, filenamePrefix, videoFormat = "auto" }) {
-  return {
-    "1": {
-      class_type: "UNETLoader",
-      inputs: { unet_name: "wan2.2_ti2v_5B_fp16.safetensors", weight_dtype: "default" }
-    },
-    "2": {
-      class_type: "CLIPLoader",
-      inputs: {
-        clip_name: "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-        type: "wan",
-        device: "default"
-      }
-    },
-    "3": {
-      class_type: "VAELoader",
-      inputs: { vae_name: "wan2.2_vae.safetensors" }
-    },
-    "4": {
-      class_type: "LoadImage",
-      inputs: { image: referenceImage }
-    },
-    "5": {
-      class_type: "CLIPTextEncode",
-      inputs: { clip: ["2", 0], text: prompt }
-    },
-    "6": {
-      class_type: "CLIPTextEncode",
-      inputs: {
-        clip: ["2", 0],
-        text: "static image, frozen frame, flicker, inconsistent face, changing clothes, extra limbs, distorted hands, text, subtitles, watermark"
-      }
-    },
-    "7": {
-      class_type: "ModelSamplingSD3",
-      inputs: { model: ["1", 0], shift: 8 }
-    },
-    "8": {
-      class_type: "Wan22ImageToVideoLatent",
-      inputs: {
-        vae: ["3", 0],
-        start_image: ["4", 0],
-        width: SCENE_WIDTH,
-        height: SCENE_HEIGHT,
-        length: SCENE_FRAMES,
-        batch_size: 1
-      }
-    },
-    "9": {
-      class_type: "KSampler",
-      inputs: {
-        model: ["7", 0],
-        positive: ["5", 0],
-        negative: ["6", 0],
-        latent_image: ["8", 0],
-        seed,
-        steps: 20,
-        cfg: 5,
-        sampler_name: "uni_pc",
-        scheduler: "simple",
-        denoise: 1
-      }
-    },
-    "10": {
-      class_type: "VAEDecode",
-      inputs: { samples: ["9", 0], vae: ["3", 0] }
-    },
-    "11": {
-      class_type: "CreateVideo",
-      inputs: { images: ["10", 0], fps: 24 }
-    },
-    "12": {
-      class_type: "SaveVideo",
-      inputs: {
-        video: ["11", 0],
-        filename_prefix: filenamePrefix,
-        format: videoFormat,
-        codec: "auto"
-      }
-    }
-  };
+export function createWanWorkflow({
+  prompt,
+  referenceImage,
+  seed,
+  filenamePrefix,
+  unet = "wan2.2_ti2v_5B_fp16.safetensors",
+  clip = "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+  vae = "wan2.2_vae.safetensors"
+}) {
+  return buildWanWorkflow({
+    prompt,
+    image: referenceImage,
+    seed,
+    filenamePrefix,
+    unet,
+    clip,
+    vae
+  });
 }
