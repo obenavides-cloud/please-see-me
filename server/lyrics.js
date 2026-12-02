@@ -25,6 +25,7 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
   const directory = await mkdtemp(path.join(os.tmpdir(), "please-see-me-align-"));
   const input = path.join(directory, "lyrics.json");
   const timeoutMs = Number(process.env.LYRIC_ALIGNMENT_TIMEOUT_MS || 1800000);
+  const startedAt = Date.now();
   try {
     await writeFile(input, JSON.stringify({ english, spanish, duration }));
     const [executable, ...args] = commandForAligner();
@@ -69,12 +70,16 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
     if (error.code === "ENOENT") {
       throw new Error("Offline bilingual lyric aligner is unavailable; install WhisperX and cache its alignment model before production");
     }
+    const exitStatus = typeof error.code === "number" ? `exit code ${error.code}` : `signal ${error.signal || "unknown"}`;
+    const processDetails = `${exitStatus}; killed=${Boolean(error.killed)}; elapsed=${Date.now() - startedAt}ms; timeout=${timeoutMs}ms`;
+    const stdout = String(error.stdout || "").trim();
+    const stderr = String(error.stderr || "").trim();
+    console.error(`WhisperX process failed (${processDetails})\nstdout:\n${stdout}\nstderr:\n${stderr}`);
     if (error.killed && error.signal === "SIGTERM") {
       throw new Error(`Bilingual lyric alignment failed: WhisperX exceeded its ${Math.ceil(timeoutMs / 1000)} second timeout`);
     }
-    const stderr = String(error.stderr || "").trim();
-    const diagnostic = stderr.split(/\r?\n/).filter(Boolean).at(-1) || error.message;
-    throw new Error(`Bilingual lyric alignment failed: ${diagnostic}`);
+    const diagnostic = [stderr, stdout].filter(Boolean).join("\n") || error.message;
+    throw new Error(`Bilingual lyric alignment failed (${processDetails}): ${diagnostic}`);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
