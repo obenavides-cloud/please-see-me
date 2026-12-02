@@ -15,10 +15,9 @@ def main():
     if language not in ("en", "es"):
         raise ValueError("LYRIC_ALIGNMENT_LANGUAGE must be en or es")
     source_lines = english_lines if language == "en" else spanish_lines
-    audio = whisperx.load_audio(audio_path)
-    duration = len(audio) / 16000
-
     with contextlib.redirect_stdout(sys.stderr):
+        audio = whisperx.load_audio(audio_path)
+        duration = len(audio) / 16000
         model, metadata = whisperx.load_align_model(
             language_code=language,
             device="cpu",

@@ -24,6 +24,7 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
   }
   const directory = await mkdtemp(path.join(os.tmpdir(), "please-see-me-align-"));
   const input = path.join(directory, "lyrics.json");
+  const timeoutMs = Number(process.env.LYRIC_ALIGNMENT_TIMEOUT_MS || 1800000);
   try {
     await writeFile(input, JSON.stringify({ english, spanish, duration }));
     const [executable, ...args] = commandForAligner();
@@ -33,7 +34,7 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
       input,
       process.env.LYRIC_ALIGNMENT_LANGUAGE || "en"
     ], {
-      timeout: Number(process.env.LYRIC_ALIGNMENT_TIMEOUT_MS || 1800000),
+      timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       env: {
         ...process.env,
@@ -42,7 +43,13 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
         CUDA_VISIBLE_DEVICES: ""
       }
     });
-    const result = JSON.parse(stdout);
+    if (!stdout.trim()) throw new Error("WhisperX returned no alignment JSON");
+    let result;
+    try {
+      result = JSON.parse(stdout);
+    } catch (error) {
+      throw new Error(`WhisperX returned invalid alignment JSON: ${error.message}`);
+    }
     if (!Array.isArray(result.lines) || result.lines.length !== english.length) {
       throw new Error("Aligner returned an incomplete lyric line map");
     }
@@ -62,7 +69,12 @@ export async function alignBilingualLyrics({ audio, english, spanish, duration }
     if (error.code === "ENOENT") {
       throw new Error("Offline bilingual lyric aligner is unavailable; install WhisperX and cache its alignment model before production");
     }
-    throw new Error(`Bilingual lyric alignment failed: ${error.message}`);
+    if (error.killed && error.signal === "SIGTERM") {
+      throw new Error(`Bilingual lyric alignment failed: WhisperX exceeded its ${Math.ceil(timeoutMs / 1000)} second timeout`);
+    }
+    const stderr = String(error.stderr || "").trim();
+    const diagnostic = stderr.split(/\r?\n/).filter(Boolean).at(-1) || error.message;
+    throw new Error(`Bilingual lyric alignment failed: ${diagnostic}`);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

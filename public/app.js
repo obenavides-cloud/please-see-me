@@ -15,7 +15,16 @@ async function api(url, options = {}) {
       ...(options.headers || {})
     }
   });
-  const body = await response.json();
+  const text = await response.text();
+  if (!text.trim()) {
+    throw new Error(`The server returned an empty response (HTTP ${response.status}). Please retry.`);
+  }
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error(`The server returned an invalid response (HTTP ${response.status}). Please retry.`);
+  }
   if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
   return body;
 }
@@ -165,13 +174,33 @@ async function loadProduction(id) {
   return result.production;
 }
 
+async function waitForPreparation(id) {
+  let result;
+  do {
+    result = await api(`/api/production/preparation/${encodeURIComponent(id)}`);
+    if (result.status === "failed") throw new Error(result.error || "Storyboard preparation failed.");
+    if (result.status === "preparing") {
+      document.querySelector("#prepareMessage").textContent = result.message || "Preparing the storyboard...";
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  } while (result.status === "preparing");
+  return result;
+}
+
 async function loadLatestProduction() {
   try {
     const productions = await api("/api/productions");
     const active = productions.find((production) =>
       ["starting", "running", "assembling", "stopping"].includes(production.status)
     );
-    if (active || productions.length) await loadProduction((active || productions[0]).id);
+    const latest = active || productions[0];
+    if (latest?.status === "preparing") {
+      const result = await waitForPreparation(latest.id);
+      showStoryboard(result.production);
+      showEstimate(result.estimate, result.estimateError);
+    } else if (latest) {
+      await loadProduction(latest.id);
+    }
   } catch (error) {
     document.querySelector("#prepareMessage").textContent = `Could not restore the last production: ${error.message}`;
   }
@@ -184,10 +213,11 @@ document.querySelector("#productionForm").addEventListener("submit", async (even
   button.disabled = true;
   message.textContent = "Checking uploads and generating storyboard...";
   try {
-    const result = await api("/api/production/prepare", {
+    const accepted = await api("/api/production/prepare", {
       method: "POST",
       body: new FormData(event.currentTarget)
     });
+    const result = await waitForPreparation(accepted.preparationId);
     showStoryboard(result.production);
     showEstimate(result.estimate, result.estimateError);
     progressTerminal = false;

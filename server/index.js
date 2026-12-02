@@ -63,6 +63,107 @@ function publicProduction(production) {
   return publicData;
 }
 
+const preparationTasks = new Set();
+
+function updatePreparation(id, updates) {
+  const production = getProduction(id);
+  if (!production || production.status !== "preparing") return production;
+  return saveProduction({
+    ...production,
+    ...updates,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+async function prepareProduction(id) {
+  try {
+    let production = getProduction(id);
+    if (!production || production.status !== "preparing") return;
+
+    updatePreparation(id, {
+      phase: "validating",
+      progressMessage: "Checking the uploaded song and reference image..."
+    });
+    const songPath = dataPath("uploads", production.songFile);
+    const referencePath = dataPath("uploads", production.referenceFile);
+    const probe = await probeVideo(songPath);
+    const duration = Number(probe.format?.duration || 0);
+    if (!probe.streams?.some((stream) => stream.codec_type === "audio")) {
+      throw new Error("Uploaded song does not contain an audio stream");
+    }
+    if (!Number.isFinite(duration) || duration < 1 || duration > 900) {
+      throw new Error("Song duration must be between 1 second and 15 minutes");
+    }
+    await validateImage(referencePath);
+
+    const storyboard = createPilotStoryboard({
+      id,
+      duration,
+      concept: production.concept,
+      characterDescription: production.characterDescription,
+      lyricsEnglish: production.lyricsEnglish,
+      lyricsSpanish: production.lyricsSpanish
+    });
+    updatePreparation(id, {
+      phase: "aligning-lyrics",
+      songDuration: duration,
+      progressMessage: "Aligning bilingual lyrics with local WhisperX; this may take several minutes..."
+    });
+    const lyricTimings = await alignBilingualLyrics({
+      audio: songPath,
+      english: production.lyricsEnglish,
+      spanish: production.lyricsSpanish,
+      duration
+    });
+
+    production = getProduction(id);
+    if (!production || production.status !== "preparing") return;
+    saveProduction({
+      ...production,
+      status: "prepared",
+      phase: "prepared",
+      updatedAt: new Date().toISOString(),
+      duration: Math.min(duration, SCENE_SECONDS * 4),
+      songDuration: duration,
+      lyricTimings,
+      seedBase: storyboard.seedBase,
+      scenes: storyboard.scenes.map((scene) => ({
+        ...scene,
+        status: "pending",
+        attempts: 0,
+        promptId: null
+      })),
+      completedScenes: 0,
+      totalScenes: storyboard.scenes.length,
+      progressMessage: "Four-scene quality pilot prepared; review the cost estimate before starting"
+    });
+    console.info(`Production preparation ${id} completed`);
+  } catch (error) {
+    const current = getProduction(id);
+    if (current?.status === "preparing") {
+      saveProduction({
+        ...current,
+        status: "failed",
+        phase: "preparation-failed",
+        error: error.message,
+        progressMessage: error.message,
+        updatedAt: new Date().toISOString()
+      });
+    }
+    console.error(`Production preparation ${id} failed: ${error.message}`);
+  }
+}
+
+function schedulePreparation(id) {
+  if (preparationTasks.has(id)) return;
+  preparationTasks.add(id);
+  setImmediate(() => {
+    prepareProduction(id)
+      .catch((error) => console.error(`Production preparation ${id} could not be recorded: ${error.message}`))
+      .finally(() => preparationTasks.delete(id));
+  });
+}
+
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
@@ -246,89 +347,67 @@ export function createApp() {
     const songFile = `${id}-song.${songExtension}`;
     const referenceExtension = reference.mimetype === "image/jpeg" ? "jpg" : reference.mimetype.slice("image/".length);
     const referenceFile = `${id}-reference.${referenceExtension}`;
-    const tempSong = dataPath("uploads", `${id}-song.upload`);
-    const tempReference = dataPath("uploads", `${id}-reference.upload`);
     try {
       await fs.mkdir(dataPath("uploads", "."), { recursive: true });
-      await fs.writeFile(tempSong, song.buffer);
-      const probe = await probeVideo(tempSong);
-      const duration = Number(probe.format?.duration || 0);
-      if (!probe.streams?.some((stream) => stream.codec_type === "audio")) {
-        throw new Error("Uploaded song does not contain an audio stream");
-      }
-      if (!Number.isFinite(duration) || duration < 1 || duration > 900) {
-        throw new Error("Song duration must be between 1 second and 15 minutes");
-      }
-
-      const storyboard = createPilotStoryboard({
-        id,
-        duration,
-        concept: req.body?.concept,
-        characterDescription: req.body?.characterDescription,
-        lyricsEnglish: req.body?.lyricsEnglish,
-        lyricsSpanish: req.body?.lyricsSpanish
-      });
-      const lyricsEnglish = String(req.body.lyricsEnglish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-      const lyricsSpanish = String(req.body.lyricsSpanish).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-      const lyricTimings = await alignBilingualLyrics({
-        audio: tempSong,
-        english: lyricsEnglish,
-        spanish: lyricsSpanish,
-        duration
-      });
-      await fs.writeFile(tempReference, reference.buffer);
-      await validateImage(tempReference);
-      await fs.rename(tempSong, dataPath("uploads", songFile));
-      await fs.rename(tempReference, dataPath("uploads", referenceFile));
-
+      await Promise.all([
+        fs.writeFile(dataPath("uploads", songFile), song.buffer),
+        fs.writeFile(dataPath("uploads", referenceFile), reference.buffer)
+      ]);
       const production = {
         id,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        status: "prepared",
-        phase: "prepared",
-        duration,
-        concept: String(req.body.concept).trim(),
-        characterDescription: String(req.body.characterDescription || "").trim(),
+        status: "preparing",
+        phase: "upload-saved",
+        duration: 0,
+        songDuration: 0,
+        concept: String(req.body?.concept || "").trim(),
+        characterDescription: String(req.body?.characterDescription || "").trim(),
         mode: "pilot",
-        songDuration: duration,
-        duration: Math.min(duration, SCENE_SECONDS * 4),
-        lyricsEnglish,
-        lyricsSpanish,
-        lyricTimings,
+        lyricsEnglish: String(req.body?.lyricsEnglish || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+        lyricsSpanish: String(req.body?.lyricsSpanish || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
         songFile,
         songMimeType: song.mimetype,
         referenceFile,
         referenceMimeType: reference.mimetype,
-        seedBase: storyboard.seedBase,
-        scenes: storyboard.scenes.map((scene) => ({
-          ...scene,
-          status: "pending",
-          attempts: 0,
-          promptId: null
-        })),
+        scenes: [],
         completedScenes: 0,
-        totalScenes: storyboard.scenes.length,
-        progressMessage: "Four-scene quality pilot prepared; review the cost estimate before starting"
+        totalScenes: 0,
+        progressMessage: "Upload saved; checking the audio and reference image..."
       };
       saveProduction(production);
-      let estimate = null;
-      let estimateError = null;
+      console.info(`Production preparation ${id} accepted`);
+      res.status(202).json({ preparationId: id, status: "preparing" });
+      schedulePreparation(id);
+    } catch (error) {
+      res.status(422).json({ error: error.message });
+    }
+  });
+
+  app.get("/api/production/preparation/:id", (req, res) => {
+    const production = getProduction(req.params.id);
+    if (!production) return res.status(404).json({ error: "Production preparation not found" });
+    if (production.status === "preparing" && !preparationTasks.has(production.id)) {
+      schedulePreparation(production.id);
+    }
+    let estimate = null;
+    let estimateError = null;
+    if (production.status === "prepared") {
       try {
         estimate = estimateProduction(production);
       } catch (error) {
         estimateError = error.message;
       }
-      res.status(201).json({ production: publicProduction(production), estimate, estimateError });
-    } catch (error) {
-      await Promise.all([
-        fs.unlink(tempSong).catch(() => {}),
-        fs.unlink(tempReference).catch(() => {}),
-        fs.unlink(dataPath("uploads", songFile)).catch(() => {}),
-        fs.unlink(dataPath("uploads", referenceFile)).catch(() => {})
-      ]);
-      res.status(422).json({ error: error.message });
     }
+    res.json({
+      status: production.status,
+      phase: production.phase,
+      message: production.progressMessage,
+      error: production.error,
+      production: production.status === "prepared" ? publicProduction(production) : undefined,
+      estimate,
+      estimateError
+    });
   });
 
   app.get("/api/productions", (_req, res) => {
@@ -449,6 +528,9 @@ export function createApp() {
 
 export function startServer() {
   const app = createApp();
+  for (const production of getProductions()) {
+    if (production.status === "preparing") schedulePreparation(production.id);
+  }
   const server = app.listen(port, () => {
     console.log(`Please See Me Studio listening on http://localhost:${port}`);
   });
