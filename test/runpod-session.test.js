@@ -13,22 +13,27 @@ test("auto-stop waits for RunPod's stopped-state readback and records the sessio
   const env = {
     DATA_DIR: process.env.DATA_DIR,
     RUNPOD_API_KEY: process.env.RUNPOD_API_KEY,
-    RUNPOD_API_URL: process.env.RUNPOD_API_URL,
+    RUNPOD_REST_API_URL: process.env.RUNPOD_REST_API_URL,
     RUNPOD_STOP_VERIFY_TIMEOUT_MS: process.env.RUNPOD_STOP_VERIFY_TIMEOUT_MS,
     RUNPOD_POLL_INTERVAL_MS: process.env.RUNPOD_POLL_INTERVAL_MS
   };
+  let podStatus = "RUNNING";
   let stopCalled = false;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const requestBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    const stopping = requestBody.query.includes("podStop");
-    if (stopping) stopCalled = true;
-    const body = stopping
-      ? { data: { podStop: { id: "mock-pod", desiredStatus: "EXITED" } } }
-      : { data: { myself: { pods: [{ id: "mock-pod", desiredStatus: "EXITED" }] } } };
+    if (request.method === "GET" && request.url === "/v2/pods/mock-pod") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "mock-pod", status: podStatus }));
+      return;
+    }
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, "/v2/pods/mock-pod/action");
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString("utf8")), { action: "stop" });
+    stopCalled = true;
+    podStatus = "EXITED";
     response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(body));
+    response.end(JSON.stringify({ id: "mock-pod", status: podStatus }));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -36,7 +41,7 @@ test("auto-stop waits for RunPod's stopped-state readback and records the sessio
   try {
     process.env.DATA_DIR = path.join(temp, "data");
     process.env.RUNPOD_API_KEY = "mock-key";
-    process.env.RUNPOD_API_URL = `http://127.0.0.1:${server.address().port}/graphql`;
+    process.env.RUNPOD_REST_API_URL = `http://127.0.0.1:${server.address().port}/v2`;
     process.env.RUNPOD_STOP_VERIFY_TIMEOUT_MS = "100";
     process.env.RUNPOD_POLL_INTERVAL_MS = "10";
     saveRunpodSession({

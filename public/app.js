@@ -53,6 +53,26 @@ function updateStartButton() {
     !document.querySelector("#approvePilotQuality").checked;
 }
 
+function canRetryPilotStartup(production) {
+  const capacityFailure = production.status === "failed" &&
+    production.scenes?.length === 4 &&
+    (production.completedScenes || 0) === 0 &&
+    production.scenes.every((scene) => scene.status === "pending") &&
+    /not enough free gpu|insufficient.*gpu|no available.*gpu|host machine/i.test(production.error || "");
+  return production.status === "prepared" ||
+    (production.status === "failed" && production.phase === "startup-failed") ||
+    capacityFailure;
+}
+
+function updateProductionStartAction(production) {
+  productionCanStart = canRetryPilotStartup(production);
+  document.querySelector("#budgetApproval").hidden = !productionCanStart;
+  document.querySelector("#startProduction").hidden = !productionCanStart;
+  document.querySelector("#startProduction").textContent =
+    production.status === "failed" ? "Retry four-scene pilot" :
+      currentMode === "pilot" ? "Generate 20-second pilot" : "Generate full video";
+}
+
 async function refreshHealth() {
   try {
     const health = await api("/api/health");
@@ -104,12 +124,8 @@ function showEstimate(estimate, error) {
 function showStoryboard(production) {
   document.querySelector("#productionPanel").hidden = false;
   currentMode = production.mode || "pilot";
-  productionCanStart = production.status === "prepared";
+  updateProductionStartAction(production);
   const isPilotReview = production.status === "quality-review";
-  document.querySelector("#budgetApproval").hidden = !productionCanStart;
-  document.querySelector("#startProduction").hidden = !productionCanStart;
-  document.querySelector("#startProduction").textContent =
-    currentMode === "pilot" ? "Generate 20-second pilot" : "Generate full video";
   const pilotReview = document.querySelector("#pilotReview");
   pilotReview.hidden = !production.pilotOutput;
   document.querySelector("#approvePilotQuality").closest("label").hidden = !isPilotReview;
@@ -139,7 +155,7 @@ function showStoryboard(production) {
 
 function renderProgress(production) {
   progressTerminal = ["quality-review", "completed", "failed"].includes(production.status);
-  productionCanStart = production.status === "prepared";
+  updateProductionStartAction(production);
   document.querySelector("#productionProgress").textContent =
     `${production.status.toUpperCase()} · ${production.progressMessage || production.phase || ""} · ` +
     `${production.completedScenes || 0}/${production.totalScenes || production.scenes.length} scenes`;

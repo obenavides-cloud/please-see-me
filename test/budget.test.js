@@ -19,5 +19,21 @@ test("auto-stop reserves two minutes and estimated session cost uses elapsed tim
     getSessionCost({ startedAt: start, hourlyRateUsd: 0.71 }, new Date("2026-01-01T01:00:00.000Z")),
     { seconds: 3600, costUsd: 0.71 }
   );
+  assert.deepEqual(
+    getSessionCost({
+      startedAt: start,
+      hourlyRateUsd: 0.4,
+      rateSegments: [
+        {
+          podId: "old-pod",
+          startedAt: start,
+          stoppedAt: "2026-01-01T00:30:00.000Z",
+          hourlyRateUsd: 0.7
+        },
+        { podId: "new-pod", startedAt: "2026-01-01T00:30:00.000Z", hourlyRateUsd: 0.4 }
+      ]
+    }, new Date("2026-01-01T01:00:00.000Z")),
+    { seconds: 3600, costUsd: 0.55 }
+  );
   assert.throws(() => getStopAt(start, 0.01, 0.71), /safety margin/);
 });

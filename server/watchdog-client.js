@@ -52,7 +52,12 @@ export async function scheduleWatchdogSession(session) {
       stopAt: session.stopAt
     })
   });
-  if (!result?.scheduled || result.sessionId !== session.productionId) {
+  const legacyConfiguredTarget = session.podId === process.env.RUNPOD_POD_ID && result?.podId === undefined;
+  if (
+    !result?.scheduled ||
+    result.sessionId !== session.productionId ||
+    (result.podId !== session.podId && !legacyConfiguredTarget)
+  ) {
     throw new Error("Independent watchdog did not confirm the shutdown schedule");
   }
   return result;

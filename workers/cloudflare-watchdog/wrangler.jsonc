@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "please-see-me-runpod-watchdog",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WATCHDOGS",
+        "class_name": "RunpodWatchdog"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RunpodWatchdog"]
+    }
+  ],
+  "vars": {
+    "RUNPOD_POD_ID": "w9jkf0ek4kk7xf",
+    "RUNPOD_REST_API_URL": "https://api.runpod.io/v2"
+  }
+}

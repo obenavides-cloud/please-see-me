@@ -41,6 +41,51 @@ async function runpodRest(pathname, options = {}) {
   return body;
 }
 
+export async function listPodsV2() {
+  const pods = [];
+  let cursor;
+  do {
+    const query = new URLSearchParams({ limit: "1000" });
+    if (cursor) query.set("cursor", cursor);
+    const result = await runpodRest(`/pods?${query}`);
+    if (!Array.isArray(result?.pods) || typeof result?.pagination?.hasNextPage !== "boolean") {
+      throw new Error("RunPod returned an invalid Pod inventory response");
+    }
+    pods.push(...result.pods);
+    cursor = result.pagination.hasNextPage ? result.pagination.nextCursor : null;
+    if (result.pagination.hasNextPage && !cursor) {
+      throw new Error("RunPod Pod inventory omitted its next-page cursor");
+    }
+  } while (cursor);
+  return pods;
+}
+
+export async function createPodV2(configuration) {
+  return runpodRest("/pods", {
+    method: "POST",
+    body: JSON.stringify(configuration)
+  });
+}
+
+export async function getGlobalVolumeV2(volumeId) {
+  return runpodRest(`/global-volumes/${encodeURIComponent(volumeId)}`);
+}
+
+export async function listGpuCatalogV2() {
+  const query = new URLSearchParams({
+    include: "AVAILABILITY",
+    product: "POD",
+    cloud: "SECURE",
+    count: "1",
+    minCudaVersion: "12.8"
+  });
+  const result = await runpodRest(`/catalog/gpus?${query}`);
+  if (!Array.isArray(result?.gpus)) {
+    throw new Error("RunPod returned an invalid GPU catalog response");
+  }
+  return result.gpus;
+}
+
 export async function executePodCommand(podId, command, env = {}) {
   const result = await runpodRest(`/pods/${encodeURIComponent(podId)}/exec`, {
     method: "POST",

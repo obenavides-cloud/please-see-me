@@ -73,3 +73,14 @@ export function saveRunpodSession(session) {
   }
   writeJson("runpod-session.json", session);
 }
+
+export function getActivePodId() {
+  return readJson("active-pod.json", null)?.podId || process.env.RUNPOD_POD_ID || null;
+}
+
+export function saveActivePodId(podId) {
+  if (typeof podId !== "string" || !podId) {
+    throw new Error("An active RunPod Pod ID is required");
+  }
+  writeJson("active-pod.json", { podId, updatedAt: new Date().toISOString() });
+}

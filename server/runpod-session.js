@@ -6,7 +6,7 @@ import {
   saveRunpodSession
 } from "./store.js";
 import { getSessionCost } from "./budget.js";
-import { stopPod } from "./runpod.js";
+import { stopPodV2 } from "./runpod.js";
 
 let stoppingSession;
 
@@ -17,12 +17,13 @@ export async function finishRunpodSession() {
 
   stoppingSession = (async () => {
     try {
-      const result = await stopPod(session.podId);
+      const result = await stopPodV2(session.podId);
       const stoppedAt = new Date();
       const cost = getSessionCost(session, stoppedAt);
       addCost({
         ...cost,
         podId: session.podId,
+        ...(session.rateSegments ? { rateSegments: session.rateSegments } : {}),
         startedAt: session.startedAt,
         stoppedAt: stoppedAt.toISOString()
       });

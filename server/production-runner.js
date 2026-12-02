@@ -3,13 +3,19 @@ import path from "node:path";
 import {
   getProduction,
   getProductions,
+  getActivePodId,
   getRunpodSession,
   getCosts,
   saveProduction,
   saveRunpodSession
 } from "./store.js";
 import { getBudget, getStopAt } from "./budget.js";
-import { executePodCommand, resumePod } from "./runpod.js";
+import { executePodCommand, getPodV2, resumePod, stopPodV2 } from "./runpod.js";
+import {
+  isGpuCapacityError,
+  recoverUnavailablePod,
+  verifyRecoveryPlacement
+} from "./runpod-recovery.js";
 import {
   getComfyStatus,
   inspectComfyModels,
@@ -108,7 +114,7 @@ export function estimateProduction(production) {
   };
 }
 
-async function waitForComfyAndModels() {
+async function waitForComfyAndModels(podId) {
   const timeoutMs = Number(process.env.COMFY_STARTUP_TIMEOUT_MS || 300000);
   const intervalMs = Number(process.env.COMFY_POLL_INTERVAL_MS || 4000);
   const deadline = Date.now() + timeoutMs;
@@ -116,8 +122,8 @@ async function waitForComfyAndModels() {
 
   while (Date.now() < deadline) {
     try {
-      await getComfyStatus();
-      const models = await inspectComfyModels();
+      await getComfyStatus(podId);
+      const models = await inspectComfyModels(podId);
       if (models.missing.length || models.missingNodes.length || !models.models) {
         const missing = [...models.missing, ...models.missingNodes.map((node) => `node:${node}`)];
         throw new Error(
@@ -148,14 +154,14 @@ function comfyError(entry) {
   return message || entry.status.messages?.[0]?.[1]?.message || "ComfyUI scene generation failed";
 }
 
-async function waitForScene(production, scene) {
+async function waitForScene(production, scene, podId) {
   const intervalMs = Number(process.env.COMFY_POLL_INTERVAL_MS || 4000);
   while (true) {
     const session = getRunpodSession();
     if (!session) throw new Error("RunPod billing session ended during video generation");
     if (Date.now() >= Date.parse(session.stopAt)) throw new Error("RunPod budget deadline reached during video generation");
 
-    const history = await getHistory(scene.promptId);
+    const history = await getHistory(scene.promptId, podId);
     const entry = history[scene.promptId];
     if (entry) {
       const error = comfyError(entry);
@@ -170,7 +176,7 @@ async function waitForScene(production, scene) {
   }
 }
 
-async function renderScene(production, scene, referenceImage, models) {
+async function renderScene(production, scene, referenceImage, models, podId) {
   const resultFile = dataPath("results", `${production.id}-scene-${String(scene.index).padStart(3, "0")}.mp4`);
   let lastError;
 
@@ -191,15 +197,15 @@ async function renderScene(production, scene, referenceImage, models) {
           ...models.models
         });
         validateGraphInputs(workflow, models.nodeInfo);
-        const submitted = await submitPrompt(workflow);
+        const submitted = await submitPrompt(workflow, podId);
         scene.promptId = submitted.prompt_id;
         scene.status = "running";
         scene.startedAt = new Date().toISOString();
         persist(production);
       }
 
-      const video = await waitForScene(production, scene);
-      const data = await fetchComfyFile(video.filename, video.subfolder || "", video.type || "output");
+      const video = await waitForScene(production, scene, podId);
+      const data = await fetchComfyFile(video.filename, video.subfolder || "", video.type || "output", podId);
       await fs.writeFile(resultFile, data);
       const validation = await validateVideo(resultFile, {
         minDuration: SCENE_SECONDS - 0.3,
@@ -216,6 +222,7 @@ async function renderScene(production, scene, referenceImage, models) {
       scene.lastFrameFile = lastFrameFile;
       scene.validation = validation;
       scene.renderSeconds = (Date.now() - renderStartedAt) / 1000;
+      scene.gpuTypeId = getRunpodSession()?.gpuTypeId || production.gpuTypeId;
       scene.completedAt = new Date().toISOString();
       scene.progressMessage = "Scene rendered and validated";
       scene.promptId = null;
@@ -261,59 +268,216 @@ async function bootstrapPod(podId) {
   throw new Error("Runpod Pod did not become available for authenticated ComfyUI bootstrap");
 }
 
+function startupRetryDelays() {
+  const configured = process.env.RUNPOD_STARTUP_RETRY_DELAYS_MS;
+  if (!configured) return [2000, 5000];
+  const delays = configured.split(",").map(Number);
+  if (delays.some((delay) => !Number.isInteger(delay) || delay < 0 || delay > 60000)) {
+    throw new Error("RUNPOD_STARTUP_RETRY_DELAYS_MS must be comma-separated delays from 0 to 60000ms");
+  }
+  return delays.slice(0, 3);
+}
+
+async function startPodWithRecovery(production, session) {
+  const delays = startupRetryDelays();
+  let capacityError;
+  const configuredPod = await getPodV2(session.podId);
+  const configuredPodRate = Number(configuredPod.cost);
+  if (!Number.isFinite(configuredPodRate) || configuredPodRate <= 0 || configuredPodRate > 0.75) {
+    throw new Error("The existing Pod's actual price is unknown or exceeds the US$0.75/hour limit");
+  }
+  if (configuredPod.gpu?.id && configuredPod.gpu.id !== session.gpuTypeId) {
+    session = { ...session, gpuTypeId: configuredPod.gpu.id };
+    saveRunpodSession(session);
+  }
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (Date.now() >= Date.parse(session.stopAt)) {
+      throw new Error("The approved pilot budget deadline passed during bounded Pod startup retries");
+    }
+    try {
+      await resumePod(session.podId);
+      const pod = await getPodV2(session.podId);
+      const hourlyRateUsd = Number(pod.cost);
+      if (!Number.isFinite(hourlyRateUsd) || hourlyRateUsd <= 0 || hourlyRateUsd > 0.75) {
+        await stopPodV2(session.podId);
+        throw new Error("The existing Pod's actual price is unknown or exceeds the US$0.75/hour limit");
+      }
+      if (pod.gpu?.id && pod.gpu.id !== session.gpuTypeId) {
+        session = { ...session, gpuTypeId: pod.gpu.id };
+        saveRunpodSession(session);
+      }
+      return { podId: session.podId, session };
+    } catch (error) {
+      if (!isGpuCapacityError(error)) throw error;
+      capacityError = error;
+      const current = await getPodV2(session.podId);
+      if (current.status === "RUNNING") return { podId: session.podId, session };
+      if (attempt < delays.length) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+      }
+    }
+  }
+
+  if (Date.now() >= Date.parse(session.stopAt)) {
+    throw new Error("The approved pilot budget deadline passed before alternate GPU recovery could begin");
+  }
+  const recovered = await recoverUnavailablePod({
+    production,
+    session,
+    existingPodId: session.podId
+  });
+  saveProduction(recovered.production);
+  return {
+    podId: recovered.pod.id,
+    session: recovered.session,
+    production: recovered.production,
+    capacityError
+  };
+}
+
+async function waitForRecoveryPlacement(podId, selection) {
+  const timeoutMs = Number(process.env.RUNPOD_RECOVERY_PLACEMENT_TIMEOUT_MS || 60000);
+  const intervalMs = Number(process.env.RUNPOD_POLL_INTERVAL_MS || 5000);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pod = await getPodV2(podId);
+    if (["ERROR", "EXITED", "TERMINATED"].includes(pod.status)) {
+      throw new Error(`Recovery Pod entered ${pod.status} before its GPU placement could be verified`);
+    }
+    if (pod.gpu?.id && pod.gpu.id !== selection.gpuId) {
+      throw new Error("RunPod assigned a different GPU than the budget-approved recovery selection");
+    }
+    if (pod.dataCenterId && pod.dataCenterId !== selection.dataCenterId) {
+      throw new Error("RunPod assigned a different data center than the verified global-volume selection");
+    }
+    if (pod.cudaVersion) {
+      verifyRecoveryPlacement(pod, selection);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, deadline - Date.now())));
+  }
+  throw new Error(
+    `Recovery Pod did not verify its GPU, CUDA version, data center, price and global-volume mount within ${Math.ceil(timeoutMs / 1000)} seconds`
+  );
+}
+
 async function runProduction(id) {
   if (activeProductions.has(id)) return;
   activeProductions.add(id);
   let production = getProduction(id);
+  let startupFailure = false;
 
   try {
-    if (!production || PRODUCTION_TERMINAL_STATES.has(production.status)) return;
-    const session = getRunpodSession();
-    if (!session || session.productionId !== id) {
-      throw new Error("The approved RunPod billing session for this production is missing");
-    }
-    if (Date.now() >= Date.parse(session.stopAt)) {
-      throw new Error("The approved RunPod budget deadline passed before production recovery could resume");
-    }
+    if (!production || (
+      PRODUCTION_TERMINAL_STATES.has(production.status) &&
+      !(production.status === "failed" && production.phase === "startup-failed")
+    )) return;
+    let session = getRunpodSession();
+    const scenesDownloaded = production.scenes.length > 0 &&
+      production.scenes.every((scene) => scene.status === "completed" && scene.outputFile);
+    const recoveringAssembly = scenesDownloaded && ["stopping-pod", "assembling"].includes(production.phase);
+    let sceneFiles = [];
 
-    updateProduction(id, { status: "starting", phase: "starting-pod", error: null });
-    const startupStartedAt = Date.now();
-    await resumePod(session.podId);
-    await bootstrapPod(session.podId);
-    const models = await waitForComfyAndModels();
-    production = getProduction(id);
-    updateProduction(id, {
-      status: "running",
-      phase: "rendering",
-      modelsReady: true,
-      startupSeconds: (Date.now() - startupStartedAt) / 1000
-    });
-    const sceneFiles = [];
-    let referencePath = dataPath("uploads", production.referenceFile);
-    for (const scene of production.scenes) {
-      if (scene.status === "completed" && scene.outputFile) {
-        const outputPath = dataPath("results", scene.outputFile);
-        if (!scene.lastFrameFile) {
-          scene.lastFrameFile = `${production.id}-scene-${String(scene.index).padStart(3, "0")}-last.png`;
-          await extractLastFrame(outputPath, dataPath("uploads", scene.lastFrameFile));
-          persist(production);
-        }
-        sceneFiles.push(outputPath);
-        referencePath = dataPath("uploads", scene.lastFrameFile);
-        continue;
+    if (recoveringAssembly) {
+      if (session && session.productionId !== id) {
+        throw new Error("A different production owns the active RunPod billing session");
       }
-      const referenceImage = await uploadComfyImage(
-        `${production.id}-scene-${String(scene.index).padStart(3, "0")}-reference${path.extname(referencePath)}`,
-        await fs.readFile(referencePath),
-        "image/png"
-      );
-      const sceneFile = await renderScene(production, scene, referenceImage, models);
-      sceneFiles.push(sceneFile);
-      referencePath = dataPath("uploads", scene.lastFrameFile);
-    }
+      const podId = session?.podId || getActivePodId();
+      if (!podId) throw new Error("No active RunPod Pod ID is available to verify shutdown during assembly recovery");
+      const stop = session
+        ? await finishRunpodSession()
+        : { ...await stopPodV2(podId), stopped: true };
+      if (!stop.stopped || !stop.verified) {
+        throw new Error("RunPod shutdown could not be verified before recovering CPU-only video assembly");
+      }
+      sceneFiles = production.scenes.map((scene) => dataPath("results", scene.outputFile));
+      await Promise.all(sceneFiles.map((file) => fs.access(file)));
+      production = getProduction(id);
+      updateProduction(id, {
+        status: "assembling",
+        phase: "assembling",
+        stoppedAt: new Date().toISOString(),
+        ...(stop.costUsd === undefined ? {} : { costUsd: stop.costUsd }),
+        progressMessage: "GPU Pod is verified stopped; resuming CPU-only video assembly"
+      });
+    } else {
+      if (!session || session.productionId !== id) {
+        throw new Error("The approved RunPod billing session for this production is missing");
+      }
+      if (Date.now() >= Date.parse(session.stopAt)) {
+        throw new Error("The approved RunPod budget deadline passed before production recovery could resume");
+      }
 
+      updateProduction(id, { status: "starting", phase: "starting-pod", error: null });
+      const startupStartedAt = Date.now();
+      startupFailure = true;
+      const selectedPod = await startPodWithRecovery(production, session);
+      session = selectedPod.session;
+      if (selectedPod.production) production = selectedPod.production;
+      const activePod = await getPodV2(selectedPod.podId);
+      if (!session.gpuTypeId && activePod.gpu?.id) {
+        session = { ...session, gpuTypeId: activePod.gpu.id };
+        saveRunpodSession(session);
+      }
+      if (production.recoverySelection) {
+        await waitForRecoveryPlacement(selectedPod.podId, production.recoverySelection);
+      }
+      await bootstrapPod(selectedPod.podId);
+      const models = await waitForComfyAndModels(selectedPod.podId);
+      startupFailure = false;
+      production = getProduction(id);
+      updateProduction(id, {
+        status: "running",
+        phase: "rendering",
+        modelsReady: true,
+        startupSeconds: (Date.now() - startupStartedAt) / 1000,
+        ...(session.gpuTypeId ? { gpuTypeId: session.gpuTypeId } : {})
+      });
+      let referencePath = dataPath("uploads", production.referenceFile);
+      for (const scene of production.scenes) {
+        if (scene.status === "completed" && scene.outputFile) {
+          const outputPath = dataPath("results", scene.outputFile);
+          if (!scene.lastFrameFile) {
+            scene.lastFrameFile = `${production.id}-scene-${String(scene.index).padStart(3, "0")}-last.png`;
+            await extractLastFrame(outputPath, dataPath("uploads", scene.lastFrameFile));
+            persist(production);
+          }
+          sceneFiles.push(outputPath);
+          referencePath = dataPath("uploads", scene.lastFrameFile);
+          continue;
+        }
+        const referenceImage = await uploadComfyImage(
+          `${production.id}-scene-${String(scene.index).padStart(3, "0")}-reference${path.extname(referencePath)}`,
+          await fs.readFile(referencePath),
+          "image/png",
+          selectedPod.podId
+        );
+        const sceneFile = await renderScene(production, scene, referenceImage, models, selectedPod.podId);
+        sceneFiles.push(sceneFile);
+        referencePath = dataPath("uploads", scene.lastFrameFile);
+      }
+
+      production = getProduction(id);
+      updateProduction(id, {
+        status: "stopping",
+        phase: "stopping-pod",
+        progressMessage: "All generated scenes are saved; stopping the GPU Pod before CPU assembly"
+      });
+      const stop = await finishRunpodSession();
+      if (!stop.stopped || !stop.verified) {
+        throw new Error("RunPod shutdown could not be verified before CPU-only video assembly");
+      }
+
+      production = getProduction(id);
+      updateProduction(id, {
+        status: "assembling",
+        phase: "assembling",
+        stoppedAt: new Date().toISOString(),
+        costUsd: stop.costUsd,
+        progressMessage: "GPU Pod is verified stopped; assembling final video and synchronized subtitles"
+      });
+    }
     production = getProduction(id);
-    updateProduction(id, { status: "assembling", phase: "assembling", progressMessage: "Assembling final video and synchronized subtitles" });
     const isPilot = production.mode === "pilot";
     const outputFile = `${production.id}-${isPilot ? "pilot" : "final"}.mp4`;
     const outputPath = dataPath("results", outputFile);
@@ -337,6 +501,7 @@ async function runProduction(id) {
     updateProduction(id, {
       ...(isPilot
         ? {
+            status: "quality-review",
             pilotOutputFile: outputFile,
             pilotOutput: output,
             pilotValidation: validation,
@@ -344,56 +509,34 @@ async function runProduction(id) {
             pilotSubtitlesSpanish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesSpanish))}`
           }
         : {
+            status: "completed",
             outputFile,
             output,
             subtitlesEnglish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesEnglish))}`,
             subtitlesSpanish: `/api/results/${encodeURIComponent(path.basename(subtitles.subtitlesSpanish))}`,
             validation
           }),
-      phase: "stopping-pod",
+      phase: isPilot ? "quality-review" : "completed",
       progressMessage: isPilot
-        ? "Pilot preview is ready; stopping the GPU Pod"
-        : "Final video is saved; stopping the GPU Pod"
+        ? "Pilot preview is ready for visual quality review"
+        : "Video exported, validated, and GPU Pod stopped"
     });
   } catch (error) {
     production = getProduction(id);
     if (production && !PRODUCTION_TERMINAL_STATES.has(production.status)) {
       updateProduction(id, {
         status: "failed",
-        phase: "failed",
+        phase: startupFailure ? "startup-failed" : "failed",
         error: error.message,
-        progressMessage: "Production stopped after an error; see details"
+        progressMessage: startupFailure
+          ? "GPU startup failed safely; the existing uploads and four-scene pilot are preserved for retry"
+          : "Production stopped after an error; see details"
       });
     }
     console.error(`Production ${id} failed: ${error.message}`);
   } finally {
     try {
-      const stop = await finishRunpodSession();
-      production = getProduction(id);
-      if (production && production.phase === "stopping-pod" && stop.stopped && production.mode === "pilot") {
-        updateProduction(id, {
-          status: "quality-review",
-          phase: "quality-review",
-          stoppedAt: new Date().toISOString(),
-          costUsd: stop.costUsd,
-          progressMessage: "Pilot preview is ready for visual quality review"
-        });
-      } else if (production && production.phase === "stopping-pod" && stop.stopped) {
-        updateProduction(id, {
-          status: "completed",
-          phase: "completed",
-          stoppedAt: new Date().toISOString(),
-          costUsd: stop.costUsd,
-          progressMessage: "Video exported, validated, and GPU Pod stopped"
-        });
-      } else if (production && production.phase === "stopping-pod" && !stop.stopped) {
-        updateProduction(id, {
-          status: "failed",
-          phase: "failed",
-          error: "Final video was saved, but there was no active RunPod session to verify GPU shutdown",
-          progressMessage: "GPU shutdown could not be verified"
-        });
-      }
+      if (getRunpodSession()?.productionId === id) await finishRunpodSession();
     } catch (error) {
       production = getProduction(id);
       if (production) {
@@ -477,13 +620,24 @@ export function approvePilotQuality(id) {
 export async function beginProduction(id) {
   const production = getProduction(id);
   if (!production) throw new Error("Production was not found");
-  if (production.status !== "prepared") throw new Error("Production is not ready to start");
+  const retryableCapacityFailure = production.status === "failed" &&
+    production.scenes?.length === 4 &&
+    production.scenes.every((scene) => scene.status === "pending") &&
+    /not enough free gpu|insufficient.*gpu|no available.*gpu|host machine/i.test(production.error || "");
+  const retryableStartupFailure = production.status === "failed" &&
+    production.phase === "startup-failed";
+  if (production.status !== "prepared" && !retryableStartupFailure && !retryableCapacityFailure) {
+    throw new Error("Production is not ready to start; only a prepared pilot or startup-only failed pilot can be retried");
+  }
+  if (process.env.RUNPOD_APPROVAL_SCOPE === "pilot" && production.mode !== "pilot") {
+    throw new Error("Billing approval is limited to the four-scene pilot");
+  }
   if (process.env.RUNPOD_BILLING_APPROVED !== "true") {
     throw new Error("Paid start is blocked; set RUNPOD_BILLING_APPROVED=true only after explicit approval");
   }
   if (!process.env.RUNPOD_API_KEY) throw new Error("RUNPOD_API_KEY is not configured");
-  const podId = process.env.RUNPOD_POD_ID;
-  if (!podId) throw new Error("RUNPOD_POD_ID is not configured");
+  const podId = getActivePodId();
+  if (!podId) throw new Error("No active RunPod Pod ID is configured");
   if (getRunpodSession()) throw new Error("A RunPod billing session is already active");
 
   const estimate = estimateProduction(production);
@@ -508,7 +662,10 @@ export async function beginProduction(id) {
     approvedAt: startedAt,
     estimate,
     stopAt,
-    progressMessage: "Approved; starting the existing Pod and checking ComfyUI"
+    error: null,
+    progressMessage: retryableStartupFailure || retryableCapacityFailure
+      ? "Approved retry; starting the existing Pod and checking compatible GPU availability if needed"
+      : "Approved; starting the existing Pod and checking ComfyUI"
   });
   launchProduction(id);
   return getProduction(id);
@@ -534,6 +691,10 @@ export function resumeActiveProductions() {
         phase: "completed",
         progressMessage: "Video exported and verified stopped before the backend restarted"
       });
+    } else if (["stopping-pod", "assembling"].includes(production.phase) &&
+        production.scenes?.length > 0 &&
+        production.scenes.every((scene) => scene.status === "completed" && scene.outputFile)) {
+      launchProduction(production.id);
     } else {
       updateProduction(production.id, {
         status: "failed",

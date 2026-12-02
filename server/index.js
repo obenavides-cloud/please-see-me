@@ -13,6 +13,7 @@ import {
   saveJobs,
   getCosts,
   addCost,
+  getActivePodId,
   getRunpodSession,
   saveRunpodSession,
   getProductions,
@@ -186,9 +187,12 @@ export function createApp() {
     if (process.env.RUNPOD_BILLING_APPROVED !== "true") {
       return res.status(403).json({ error: "Paid start blocked: set RUNPOD_BILLING_APPROVED=true only after explicit approval" });
     }
+    if (process.env.RUNPOD_APPROVAL_SCOPE === "pilot") {
+      return res.status(403).json({ error: "Manual Pod starts are disabled; billing approval is limited to the four-scene pilot" });
+    }
     if (req.body?.approved !== true) return res.status(400).json({ error: "Explicit approval is required" });
-    const podId = process.env.RUNPOD_POD_ID;
-    if (!podId) return res.status(400).json({ error: "RUNPOD_POD_ID is required" });
+    const podId = getActivePodId();
+    if (!podId) return res.status(400).json({ error: "No active RunPod Pod ID is configured" });
     if (getRunpodSession()) return res.status(409).json({ error: "A RunPod billing session is already active" });
 
     const hourlyRateUsd = Number(process.env.RUNPOD_GPU_RATE_USD || 0);
@@ -229,8 +233,8 @@ export function createApp() {
   });
 
   app.post("/api/runpod/stop", async (req, res) => {
-    const podId = process.env.RUNPOD_POD_ID;
-    if (!podId) return res.status(400).json({ error: "RUNPOD_POD_ID is required" });
+    const podId = getActivePodId();
+    if (!podId) return res.status(400).json({ error: "No active RunPod Pod ID is configured" });
     if (req.body?.podId && req.body.podId !== podId) {
       return res.status(400).json({ error: "Only the configured RunPod Pod can be stopped" });
     }
@@ -509,7 +513,7 @@ export function createApp() {
     const seconds = Number(req.body?.seconds);
     if (!Number.isFinite(seconds) || seconds < 0) return res.status(400).json({ error: "seconds must be non-negative" });
     const costUsd = seconds / 3600 * Number(process.env.RUNPOD_GPU_RATE_USD || 0);
-    res.status(201).json(addCost({ seconds, costUsd, podId: process.env.RUNPOD_POD_ID || null }));
+    res.status(201).json(addCost({ seconds, costUsd, podId: getActivePodId() }));
   });
 
   app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found" }));

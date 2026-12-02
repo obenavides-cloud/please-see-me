@@ -24,6 +24,22 @@ export function getStopAt(startedAt, remainingUsd, hourlyRateUsd, guardSeconds =
 }
 
 export function getSessionCost(session, stoppedAt = new Date()) {
+  if (Array.isArray(session.rateSegments) && session.rateSegments.length) {
+    return session.rateSegments.reduce((total, segment) => {
+      const start = new Date(segment.startedAt).getTime();
+      const stop = new Date(segment.stoppedAt || stoppedAt).getTime();
+      const seconds = Math.max(0, (stop - start) / 1000);
+      const hourlyRateUsd = Number(segment.hourlyRateUsd);
+      if (!Number.isFinite(start) || !Number.isFinite(stop) ||
+          !Number.isFinite(hourlyRateUsd) || hourlyRateUsd <= 0) {
+        throw new Error("RunPod billing session contains an invalid rate segment");
+      }
+      return {
+        seconds: total.seconds + seconds,
+        costUsd: total.costUsd + seconds / 3600 * hourlyRateUsd
+      };
+    }, { seconds: 0, costUsd: 0 });
+  }
   const seconds = Math.max(0, (new Date(stoppedAt).getTime() - new Date(session.startedAt).getTime()) / 1000);
   return {
     seconds,

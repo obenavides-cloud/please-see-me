@@ -1,14 +1,16 @@
 import { selectWanModels } from "./wan.js";
+import { getActivePodId } from "./store.js";
 
-export function comfyUrl(pathname) {
-  const podId = process.env.RUNPOD_POD_ID;
-  const base = process.env.COMFYUI_URL ||
+export function comfyUrl(pathname, podId = getActivePodId()) {
+  const configuredPodId = process.env.RUNPOD_POD_ID;
+  const configuredBase = podId === configuredPodId ? process.env.COMFYUI_URL : null;
+  const base = configuredBase ||
     (podId ? `https://${podId}-8188.proxy.runpod.net` : "http://127.0.0.1:8188");
   return new URL(pathname, `${base.replace(/\/$/, "")}/`).toString();
 }
 
-async function comfyFetch(pathname, options = {}) {
-  const response = await fetch(comfyUrl(pathname), {
+async function comfyFetch(pathname, options = {}, podId) {
+  const response = await fetch(comfyUrl(pathname, podId), {
     ...options,
     headers: comfyHeaders(options.headers || {}),
     signal: options.signal || AbortSignal.timeout(15000)
@@ -28,56 +30,56 @@ function comfyHeaders(extra = {}) {
   return headers;
 }
 
-export async function getComfyStatus() {
-  const response = await comfyFetch("system_stats");
+export async function getComfyStatus(podId) {
+  const response = await comfyFetch("system_stats", {}, podId);
   return response.json();
 }
 
-export async function submitPrompt(prompt) {
+export async function submitPrompt(prompt, podId) {
   const response = await comfyFetch("prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ prompt })
-  });
+  }, podId);
   const body = await response.json();
   if (!body.prompt_id) throw new Error(body.error?.message || "ComfyUI did not return a prompt ID");
   return body;
 }
 
-export async function getHistory(promptId) {
-  const response = await comfyFetch(`history/${encodeURIComponent(promptId)}`);
+export async function getHistory(promptId, podId) {
+  const response = await comfyFetch(`history/${encodeURIComponent(promptId)}`, {}, podId);
   return response.json();
 }
 
-export async function fetchComfyFile(filename, subfolder = "", type = "output") {
-  const url = new URL(comfyUrl("view"));
+export async function fetchComfyFile(filename, subfolder = "", type = "output", podId) {
+  const url = new URL(comfyUrl("view", podId));
   url.searchParams.set("filename", filename);
   url.searchParams.set("subfolder", subfolder);
   url.searchParams.set("type", type);
   const response = await comfyFetch(url.toString(), {
     signal: AbortSignal.timeout(Number(process.env.COMFY_DOWNLOAD_TIMEOUT_MS || 120000))
-  });
+  }, podId);
   return Buffer.from(await response.arrayBuffer());
 }
 
-export async function uploadComfyImage(filename, data, mimeType) {
+export async function uploadComfyImage(filename, data, mimeType, podId) {
   const form = new FormData();
   form.append("image", new Blob([data], { type: mimeType }), filename);
   form.append("overwrite", "1");
   form.append("type", "input");
-  const response = await comfyFetch("upload/image", { method: "POST", body: form });
+  const response = await comfyFetch("upload/image", { method: "POST", body: form }, podId);
   const body = await response.json();
   if (!body.name) throw new Error("ComfyUI did not return the uploaded image name");
   return body.name;
 }
 
-export async function getNodeInfo() {
-  const response = await comfyFetch("object_info", { signal: AbortSignal.timeout(30000) });
+export async function getNodeInfo(podId) {
+  const response = await comfyFetch("object_info", { signal: AbortSignal.timeout(30000) }, podId);
   return response.json();
 }
 
-export async function inspectComfyModels() {
-  const objectInfo = await getNodeInfo();
+export async function inspectComfyModels(podId) {
+  const objectInfo = await getNodeInfo(podId);
   const requirements = [
     ["UNETLoader", "unet_name", "wan2.2_ti2v_5B_fp16.safetensors"],
     ["CLIPLoader", "clip_name", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"],

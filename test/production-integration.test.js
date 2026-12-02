@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
@@ -17,14 +17,19 @@ const envKeys = [
   "RUNPOD_API_URL",
   "RUNPOD_REST_API_URL",
   "RUNPOD_BILLING_APPROVED",
+  "RUNPOD_APPROVAL_SCOPE",
   "RUNPOD_GPU_RATE_USD",
   "RUNPOD_MAX_BUDGET_USD",
   "RUNPOD_ESTIMATED_SECONDS_PER_SCENE",
+  "RUNPOD_STARTUP_RETRY_DELAYS_MS",
+  "RUNPOD_RECOVERY_RETRY_DELAYS_MS",
   "RUNPOD_WATCHDOG_URL",
   "RUNPOD_WATCHDOG_TOKEN",
   "PUBLIC_BASE_URL",
   "COMFYUI_URL",
   "LYRIC_ALIGNER_COMMAND",
+  "LYRIC_ALIGNER_DELAY_MS",
+  "LYRIC_ALIGNER_FAILURE",
   "LYRIC_ALIGNMENT_LANGUAGE",
   "COMFY_POLL_INTERVAL_MS",
   "COMFY_STARTUP_TIMEOUT_MS"
@@ -41,12 +46,34 @@ async function json(response) {
   return body;
 }
 
+async function prepare(base, form) {
+  const response = await fetch(`${base}/api/production/prepare`, { method: "POST", body: form });
+  assert.equal(response.status, 202);
+  const accepted = await json(response);
+  let result = await json(await fetch(`${base}/api/production/preparation/${accepted.preparationId}`));
+  assert.equal(result.status, "preparing", "alignment must continue after the upload request returns");
+  result = await pollPreparation(base, accepted.preparationId, result);
+  assert.equal(result.status, "prepared", result.error || "storyboard preparation did not finish");
+  return result;
+}
+
+async function pollPreparation(base, id, result) {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline && result.status === "preparing") {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    result = await json(await fetch(`${base}/api/production/preparation/${id}`));
+  }
+  return result;
+}
+
 test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual video, then stops the Pod", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "psm-production-"));
   const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
   const podOperations = [];
   const submittedWorkflows = [];
   const watchdogSessions = [];
+  let stopSnapshot;
+  let podStatus = "EXITED";
   let mockVideo;
   let promptRequests = 0;
   let modelsAvailable = true;
@@ -55,6 +82,31 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     assert.equal(request.headers.authorization, "Bearer mock-key");
+    if (request.url === "/v2/pods/mock-pod" && request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        id: "mock-pod",
+        status: podStatus,
+        gpu: { id: "mock-gpu" },
+        cost: 0.71
+      }));
+      return;
+    }
+    if (request.url === "/v2/pods/mock-pod/action" && request.method === "POST") {
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString("utf8")), { action: "stop" });
+      const sceneFiles = await readdir(path.join(temp, "data", "results"));
+      const lastFrameFiles = await readdir(path.join(temp, "data", "uploads"));
+      stopSnapshot = {
+        sceneCount: sceneFiles.filter((file) => /-scene-\d{3}\.mp4$/.test(file)).length,
+        lastFrameCount: lastFrameFiles.filter((file) => /-scene-\d{3}-last\.png$/.test(file)).length,
+        finalVideoExists: sceneFiles.some((file) => /-pilot\.mp4$/.test(file))
+      };
+      podOperations.push("stop");
+      podStatus = "EXITED";
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "mock-pod", status: podStatus }));
+      return;
+    }
     if (request.url === "/v2/pods/mock-pod/exec") {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       assert.equal(body.command[0], "python3");
@@ -67,15 +119,17 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (body.query.includes("podResume")) {
       podOperations.push("resume");
+      podStatus = "RUNNING";
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ data: { podResume: { id: "mock-pod", desiredStatus: "RUNNING" } } }));
     } else if (body.query.includes("podStop")) {
-      podOperations.push("stop");
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ data: { podStop: { id: "mock-pod", desiredStatus: "EXITED" } } }));
+      response.writeHead(410, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ errors: [{ message: "Production shutdown must use REST v2" }] }));
     } else {
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ data: { myself: { pods: [{ id: "mock-pod", name: "Mock", desiredStatus: "EXITED" }] } } }));
+      response.end(JSON.stringify({
+        data: { myself: { pods: [{ id: "mock-pod", name: "Mock", desiredStatus: podStatus }] } }
+      }));
     }
   });
 
@@ -102,7 +156,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       const session = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       watchdogSessions.push(session);
       response.writeHead(201, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ scheduled: true, sessionId: session.sessionId }));
+      response.end(JSON.stringify({ scheduled: true, sessionId: session.sessionId, podId: session.podId }));
       return;
     }
     response.writeHead(404);
@@ -212,6 +266,8 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       process.execPath,
       path.resolve("test/fixtures/mock-aligner.js")
     ]);
+    process.env.LYRIC_ALIGNER_DELAY_MS = "1000";
+    process.env.LYRIC_ALIGNER_FAILURE = "false";
     process.env.RUNPOD_WATCHDOG_URL = `http://127.0.0.1:${watchdog.address().port}`;
     process.env.RUNPOD_WATCHDOG_TOKEN = "mock-watchdog-token";
     process.env.COMFY_POLL_INTERVAL_MS = "10";
@@ -233,7 +289,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     form.append("lyricsEnglish", "I will find my way");
     form.append("lyricsSpanish", "Encontraré mi camino");
 
-    const prepared = await json(await fetch(`${base}/api/production/prepare`, { method: "POST", body: form }));
+    const prepared = await prepare(base, form);
     assert.equal(prepared.production.scenes.length, 4);
     assert.equal(prepared.production.mode, "pilot");
     assert.ok(prepared.production.songDuration >= 278);
@@ -294,6 +350,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     assert.equal(production.scenes[0].status, "completed");
     assert.equal(production.scenes[0].attempts, 2);
     assert.deepEqual(podOperations, ["resume", "bootstrap", "stop"]);
+    assert.deepEqual(stopSnapshot, { sceneCount: 4, lastFrameCount: 4, finalVideoExists: false });
     assert.equal(submittedWorkflows.length, 5);
     assert.equal(submittedWorkflows[1]["7"].inputs.start_image[0], "6");
     assert.equal(submittedWorkflows[1]["7"].inputs.length, 121);
@@ -341,10 +398,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     secondForm.append("concept", "A child discovers courage and friendship");
     secondForm.append("lyricsEnglish", "I will find my way");
     secondForm.append("lyricsSpanish", "Encontraré mi camino");
-    const missingModels = await json(await fetch(`${base}/api/production/prepare`, {
-      method: "POST",
-      body: secondForm
-    }));
+    const missingModels = await prepare(base, secondForm);
     await json(await fetch(`${base}/api/production/${missingModels.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -361,6 +415,39 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     assert.equal(failedProduction.status, "failed");
     assert.match(failedProduction.error, /No model download was attempted/);
     assert.equal(submittedWorkflows.length, 5);
+    assert.deepEqual(podOperations, ["resume", "bootstrap", "stop", "resume", "bootstrap", "stop"]);
+
+    process.env.LYRIC_ALIGNER_FAILURE = "true";
+    const failedForm = new FormData();
+    const originalSong = await readFile(songPath);
+    const originalReference = await readFile(referencePath);
+    failedForm.append("song", new Blob([originalSong], { type: "audio/mpeg" }), "song.mp3");
+    failedForm.append("reference", new Blob([originalReference], { type: "image/png" }), "reference.png");
+    failedForm.append("concept", "A child discovers courage and friendship");
+    failedForm.append("lyricsEnglish", "I will find my way");
+    failedForm.append("lyricsSpanish", "Encontraré mi camino");
+    const failedResponse = await fetch(`${base}/api/production/prepare`, {
+      method: "POST",
+      body: failedForm
+    });
+    assert.equal(failedResponse.status, 202);
+    const failedAccepted = await json(failedResponse);
+    let preparationFailure = await json(await fetch(
+      `${base}/api/production/preparation/${failedAccepted.preparationId}`
+    ));
+    preparationFailure = await pollPreparation(base, failedAccepted.preparationId, preparationFailure);
+    assert.equal(preparationFailure.status, "failed");
+    assert.match(preparationFailure.error, /mock forced alignment diagnostic/);
+    const failedRecord = JSON.parse(await readFile(path.join(temp, "data", "productions.json"), "utf8"))
+      .find((item) => item.id === failedAccepted.preparationId);
+    assert.deepEqual(
+      await readFile(path.join(temp, "data", "uploads", failedRecord.songFile)),
+      originalSong
+    );
+    assert.deepEqual(
+      await readFile(path.join(temp, "data", "uploads", failedRecord.referenceFile)),
+      originalReference
+    );
     assert.deepEqual(podOperations, ["resume", "bootstrap", "stop", "resume", "bootstrap", "stop"]);
   } finally {
     if (appServer) {
