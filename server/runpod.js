@@ -149,18 +149,15 @@ export async function getPods() {
 }
 
 export async function resumePod(podId) {
-  const existing = (await getPods()).find((pod) => pod.id === podId);
-  if (!existing) throw new Error(`Runpod Pod ${podId} was not found`);
-  if (existing.desiredStatus === "RUNNING") return existing;
-  const data = await graphql(`
-    mutation Resume($podId: String!, $gpuCount: Int) {
-      podResume(input: { podId: $podId, gpuCount: $gpuCount }) {
-        id
-        desiredStatus
-      }
-    }
-  `, { podId, gpuCount: 1 });
-  return data.podResume;
+  const existing = await getPodV2(podId);
+  if (["RUNNING", "PROVISIONING", "STARTING"].includes(existing.status)) return existing;
+  if (!["EXITED", "STOPPED", "ERROR"].includes(existing.status)) {
+    throw new Error(`Runpod Pod ${podId} cannot be started from ${existing.status}`);
+  }
+  return runpodRest(`/pods/${encodeURIComponent(podId)}/action`, {
+    method: "POST",
+    body: JSON.stringify({ action: "start" })
+  });
 }
 
 export async function stopPod(podId) {

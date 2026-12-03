@@ -7,6 +7,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { inflateSync } from "node:zlib";
 import { createApp } from "../server/index.js";
 
 const exec = promisify(execFile);
@@ -127,7 +128,15 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
       return;
     }
     if (request.url === "/v2/pods/mock-pod/action" && request.method === "POST") {
-      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString("utf8")), { action: "stop" });
+      const { action } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (action === "start") {
+        podOperations.push("resume");
+        podStatus = "RUNNING";
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ id: "mock-pod", status: podStatus }));
+        return;
+      }
+      assert.equal(action, "stop");
       const sceneFiles = await readdir(path.join(temp, "data", "results"));
       const lastFrameFiles = await readdir(path.join(temp, "data", "uploads"));
       stopSnapshot = {
@@ -144,19 +153,20 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     if (request.url === "/v2/pods/mock-pod/exec") {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       assert.equal(body.command[0], "python3");
-      assert.match(body.command[2], /MODEL_LINKS/);
+      assert.ok(body.command[2].length <= 4096);
+      const compressed = body.command[2].match(/b64decode\("([^"]+)"\)/)?.[1];
+      assert.ok(compressed, "bootstrap script should be compressed into a valid Python command");
+      const script = inflateSync(Buffer.from(compressed, "base64")).toString("utf8");
+      assert.equal(script, await readFile(new URL("../scripts/bootstrap-comfy.py", import.meta.url), "utf8"));
+      assert.equal(body.cwd, "/workspace");
+      assert.equal(body.env.PSM_MODELS_DIR, "/workspace/psm-models");
       podOperations.push("bootstrap");
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ stdout: '{"ready":true}', stderr: "", exitCode: 0, timedOut: false }));
       return;
     }
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (body.query.includes("podResume")) {
-      podOperations.push("resume");
-      podStatus = "RUNNING";
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ data: { podResume: { id: "mock-pod", desiredStatus: "RUNNING" } } }));
-    } else if (body.query.includes("podStop")) {
+    if (body.query.includes("podStop")) {
       response.writeHead(410, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ errors: [{ message: "Production shutdown must use REST v2" }] }));
     } else {

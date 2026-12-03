@@ -1,5 +1,6 @@
 import fs, { readFile } from "node:fs/promises";
 import path from "node:path";
+import { deflateSync } from "node:zlib";
 import {
   getProduction,
   getProductions,
@@ -250,6 +251,12 @@ async function renderScene(production, scene, referenceImage, models, podId) {
 
 async function bootstrapPod(podId) {
   const script = await readFile(new URL("../scripts/bootstrap-comfy.py", import.meta.url), "utf8");
+  const compressedScript = deflateSync(Buffer.from(script)).toString("base64");
+  const commandScript =
+    `import base64,zlib;exec(zlib.decompress(base64.b64decode("${compressedScript}")))`;
+  if (commandScript.length > 4096) {
+    throw new Error("ComfyUI bootstrap script exceeds Runpod's 4096-character command-argument limit");
+  }
   const env = {
     PSM_MODELS_DIR: process.env.PSM_MODELS_DIR || "/workspace/psm-models",
     COMFYUI_ROOT: process.env.COMFYUI_ROOT || "/opt/comfyui-baked",
@@ -262,7 +269,7 @@ async function bootstrapPod(podId) {
   const deadline = Date.now() + Number(process.env.COMFY_STARTUP_TIMEOUT_MS || 300000);
   while (Date.now() < deadline) {
     try {
-      await executePodCommand(podId, ["python3", "-c", script], env);
+      await executePodCommand(podId, ["python3", "-c", commandScript], env);
       return;
     } catch (error) {
       if (![409, 502, 503].includes(error.status)) throw error;
