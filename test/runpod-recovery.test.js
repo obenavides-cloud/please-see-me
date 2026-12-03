@@ -77,6 +77,32 @@ test("GPU recovery rejects estimates that exceed the remaining US$2 pilot balanc
   assert.deepEqual(candidates, []);
 });
 
+test("the live RTX A5000 is preferred only when total rendering estimates tie", () => {
+  const production = {
+    scenes: Array.from({ length: 4 }, () => ({ status: "pending" }))
+  };
+  const tied = rankCompatibleGpuCandidates({
+    production,
+    remainingUsd: 2,
+    gpus: [
+      gpu({ id: "generic-27gb", rate: 0.27 }),
+      gpu({ id: "RTX A5000", rate: 0.27 })
+    ]
+  });
+  assert.equal(tied[0].gpuName, "RTX A5000");
+
+  const lowerTotalCost = rankCompatibleGpuCandidates({
+    production,
+    remainingUsd: 2,
+    gpus: [
+      gpu({ id: "RTX A5000", rate: 0.27 }),
+      gpu({ id: "lower-cost-option", rate: 0.20 })
+    ],
+    maxHourlyRateUsd: 0.75
+  });
+  assert.equal(lowerTotalCost[0].gpuName, "lower-cost-option");
+});
+
 test("recovery requires the selected GPU, location, CUDA floor and original global mount at startup", () => {
   const selection = {
     gpuId: "nvidia-24gb",
@@ -260,6 +286,22 @@ test("recovery mock reuses the saved global volume and retargets the independent
       hourlyRateUsd: 0.69,
       budgetLimitUsd: 2
     };
+
+    await assert.rejects(
+      recoverUnavailablePod({
+        production,
+        session,
+        existingPodId: "original-pod",
+        approvedSelection: {
+          gpuId: "different-gpu",
+          dataCenterId: "US-TX-3",
+          hourlyRateUsd: 0.4,
+          estimatedProductionCostUsd: 0.1
+        }
+      }),
+      /Live GPU prices or availability changed after approval/
+    );
+    assert.equal(operations.filter((operation) => operation === "POST /v2/pods").length, 0);
 
     const result = await recoverUnavailablePod({
       production,

@@ -13,6 +13,7 @@ import { scheduleWatchdogSession } from "./watchdog-client.js";
 
 const MIN_VRAM_GB = 24;
 const MAX_HOURLY_RATE_USD = 0.75;
+export const MAX_PILOT_BUDGET_USD = 2;
 const PREFERRED_RATE_MIN_USD = 0.30;
 const PREFERRED_RATE_MAX_USD = 0.50;
 const MIN_CUDA_VERSION = "12.8";
@@ -43,8 +44,25 @@ export function verifyRecoveryPlacement(pod, selection) {
     );
   }
   const rate = Number(pod.cost);
-  if (!Number.isFinite(rate) || rate <= 0 || rate > MAX_HOURLY_RATE_USD) {
-    throw new Error("The recovery Pod's verified hourly price is unknown or exceeds US$0.75");
+  if (!Number.isFinite(rate) || rate <= 0 || rate > MAX_HOURLY_RATE_USD ||
+      (Number.isFinite(selection.hourlyRateUsd) && rate > selection.hourlyRateUsd)) {
+    throw new Error("The recovery Pod's verified hourly price is unknown or exceeds its approved limit");
+  }
+}
+
+export async function assertNoRecoveryPodDuplicates({ productionId, existingPodId }) {
+  let pods;
+  try {
+    pods = await listPodsV2();
+  } catch (error) {
+    throw requiredScopeError(error, "checking for duplicate recovery Pods", "pods:read");
+  }
+  const prefix = `psm-${productionId}-`;
+  const duplicates = pods.filter((pod) =>
+    pod.id !== existingPodId && pod.name?.startsWith(prefix) && pod.status !== "TERMINATED"
+  );
+  if (duplicates.length) {
+    throw new Error("A previous recovery Pod for this pilot still exists; no additional Pod will be started");
   }
 }
 
@@ -95,6 +113,7 @@ function candidateEstimate(production, gpu, dataCenter, hourlyRateUsd, productio
     hourlyRateUsd,
     dataCenterId: dataCenter.id,
     availability: dataCenter.availability,
+    gpuAvailability: gpu.availability,
     secondsPerScene: sceneTiming.seconds,
     startupSeconds: startupTiming.seconds,
     performanceBasis: sceneTiming.basis,
@@ -144,11 +163,132 @@ export function rankCompatibleGpuCandidates({
 
   return candidates.sort((a, b) =>
     a.estimatedProductionCostUsd - b.estimatedProductionCostUsd ||
+    Number(!/RTX A5000/i.test(a.gpuName) || Math.abs(a.hourlyRateUsd - 0.27) >= 0.005) -
+      Number(!/RTX A5000/i.test(b.gpuName) || Math.abs(b.hourlyRateUsd - 0.27) >= 0.005) ||
     Number(!(a.hourlyRateUsd >= PREFERRED_RATE_MIN_USD && a.hourlyRateUsd <= PREFERRED_RATE_MAX_USD)) -
       Number(!(b.hourlyRateUsd >= PREFERRED_RATE_MIN_USD && b.hourlyRateUsd <= PREFERRED_RATE_MAX_USD)) ||
     b.hourlyRateUsd - a.hourlyRateUsd ||
     a.dataCenterId.localeCompare(b.dataCenterId)
   );
+}
+
+function pilotBudget() {
+  const configuredBudget = Number(process.env.RUNPOD_MAX_BUDGET_USD || MAX_PILOT_BUDGET_USD);
+  return getBudget(Math.min(configuredBudget, MAX_PILOT_BUDGET_USD), getCosts());
+}
+
+function sameApprovedSelection(selection, candidate) {
+  return selection?.gpuId === candidate.gpuId &&
+    selection?.dataCenterId === candidate.dataCenterId &&
+    selection?.gpuName === candidate.gpuName &&
+    Number(selection?.vramGb) === candidate.vramGb &&
+    selection?.gpuAvailability === candidate.gpuAvailability &&
+    selection?.availability === candidate.availability &&
+    selection?.performanceBasis === candidate.performanceBasis &&
+    selection?.globalVolumeId === candidate.globalVolumeId &&
+    selection?.globalMountPath === candidate.globalMountPath &&
+    JSON.stringify(selection?.availableCudaVersions) === JSON.stringify(candidate.availableCudaVersions) &&
+    Math.abs(Number(selection.secondsPerScene) - candidate.secondsPerScene) < 1e-9 &&
+    Math.abs(Number(selection.startupSeconds) - candidate.startupSeconds) < 1e-9 &&
+    Math.abs(Number(selection.estimatedGpuSeconds) - candidate.estimatedGpuSeconds) < 1e-9 &&
+    Math.abs(Number(selection.hourlyRateUsd) - candidate.hourlyRateUsd) < 1e-9 &&
+    Math.abs(Number(selection.estimatedProductionCostUsd) - candidate.estimatedProductionCostUsd) < 1e-9;
+}
+
+export async function estimateRecoveryCandidate({ production, existingPodId }) {
+  let sourcePod;
+  try {
+    sourcePod = await getPodV2(existingPodId);
+  } catch (error) {
+    throw requiredScopeError(error, "reading the existing Pod", "pods:read");
+  }
+  if (!["EXITED", "STOPPED"].includes(sourcePod.status)) {
+    throw new Error("The configured Pod must be stopped before a pilot GPU estimate can be approved");
+  }
+
+  const mount = globalMount(sourcePod);
+  try {
+    const volume = await getGlobalVolumeV2(mount.volumeId);
+    if (volume?.id !== mount.volumeId) throw new Error("RunPod returned a different global volume");
+  } catch (error) {
+    throw requiredScopeError(error, "verifying the existing global volume", "volumes:read");
+  }
+  await assertNoRecoveryPodDuplicates({ productionId: production.id, existingPodId });
+
+  let gpus;
+  try {
+    gpus = await listGpuCatalogV2();
+  } catch (error) {
+    throw requiredScopeError(error, "reading GPU prices, compatibility, and live stock", "catalog:read");
+  }
+
+  const budget = pilotBudget();
+  const candidates = rankCompatibleGpuCandidates({
+    gpus,
+    production,
+    productions: getProductions(),
+    remainingUsd: budget.remainingUsd
+  });
+  const candidate = candidates[0];
+  if (!candidate) {
+    throw new Error(
+      `No compatible GPU with at least ${MIN_VRAM_GB} GB VRAM, CUDA ${MIN_CUDA_VERSION}+, live stock, and a rate at or below US$${MAX_HOURLY_RATE_USD.toFixed(2)}/hour is available within the remaining pilot budget.`
+    );
+  }
+  const gpu = gpus.find((item) => item.id === candidate.gpuId);
+  const availableCudaVersions = gpu.cudaVersions
+    .filter((item) => item.available && versionAtLeast(item.version, MIN_CUDA_VERSION))
+    .map((item) => item.version)
+    .sort();
+  const pendingScenes = production.scenes.filter((scene) => scene.status !== "completed").length;
+  const selection = {
+    gpuId: candidate.gpuId,
+    dataCenterId: candidate.dataCenterId,
+    hourlyRateUsd: candidate.hourlyRateUsd,
+    estimatedProductionCostUsd: candidate.estimatedProductionCostUsd,
+    gpuName: candidate.gpuName,
+    vramGb: candidate.vramGb,
+    gpuAvailability: candidate.gpuAvailability,
+    availability: candidate.availability,
+    availableCudaVersions,
+    secondsPerScene: candidate.secondsPerScene,
+    startupSeconds: candidate.startupSeconds,
+    estimatedGpuSeconds: candidate.estimatedGpuSeconds,
+    performanceBasis: candidate.performanceBasis,
+    globalVolumeId: mount.volumeId,
+    globalMountPath: mount.path,
+    budgetLimitUsd: budget.maxBudgetUsd,
+    spentUsd: budget.spentUsd,
+    remainingUsd: budget.remainingUsd
+  };
+
+  return {
+    selection,
+    estimate: {
+      sceneCount: production.scenes.length,
+      estimatedRenderSceneCount: pendingScenes,
+      secondsPerScene: candidate.secondsPerScene,
+      startupSeconds: candidate.startupSeconds,
+      timingBasis: candidate.performanceBasis,
+      retryReserveFactor: RETRY_RESERVE_FACTOR,
+      estimatedRenderSeconds: pendingScenes * candidate.secondsPerScene * RETRY_RESERVE_FACTOR,
+      estimatedGpuSeconds: candidate.estimatedGpuSeconds,
+      estimatedCostUsd: candidate.estimatedProductionCostUsd,
+      hourlyRateUsd: candidate.hourlyRateUsd,
+      budgetLimitUsd: budget.maxBudgetUsd,
+      spentUsd: budget.spentUsd,
+      remainingUsd: budget.remainingUsd,
+      gpuName: candidate.gpuName,
+      gpuId: candidate.gpuId,
+      vramGb: candidate.vramGb,
+      gpuAvailability: candidate.gpuAvailability,
+      availableCudaVersions,
+      availability: candidate.availability,
+      dataCenterId: candidate.dataCenterId,
+      globalVolumeId: mount.volumeId,
+      globalMountPath: mount.path
+    }
+  };
 }
 
 function retryDelays() {
@@ -237,7 +377,8 @@ function verifyPodMountAndGpu(pod, candidate, mount) {
     throw new Error("RunPod did not attach the existing global volume at its original path");
   }
   const actualRate = Number(pod.cost);
-  if (!Number.isFinite(actualRate) || actualRate <= 0 || actualRate > MAX_HOURLY_RATE_USD) {
+  if (!Number.isFinite(actualRate) || actualRate <= 0 ||
+      actualRate > MAX_HOURLY_RATE_USD || actualRate > candidate.hourlyRateUsd) {
     throw new Error("The created Pod's actual hourly price is unknown or exceeds the US$0.75 limit");
   }
   return actualRate;
@@ -271,10 +412,7 @@ async function stopCandidateAfterFailure(podId, session, reason) {
 }
 
 async function adoptCandidate(pod, candidate, mount, session, production, estimate) {
-  const budget = getBudget(
-    Number(process.env.RUNPOD_MAX_BUDGET_USD || 2),
-    getCosts()
-  );
+  const budget = pilotBudget();
   const switchedAt = new Date().toISOString();
   const completedSegments = session.rateSegments?.length
     ? session.rateSegments.map((segment, index) =>
@@ -372,16 +510,24 @@ async function adoptCandidate(pod, candidate, mount, session, production, estima
     ...production,
     gpuTypeId: candidate.gpuId,
     recoverySelection: {
+      ...production.recoverySelection,
       gpuName: candidate.gpuName,
       gpuId: candidate.gpuId,
       vramGb: candidate.vramGb,
-      hourlyRateUsd: actualRate,
+      gpuAvailability: candidate.gpuAvailability,
+      availability: candidate.availability,
+      availableCudaVersions: candidate.availableCudaVersions,
+      hourlyRateUsd: candidate.hourlyRateUsd,
       dataCenterId: candidate.dataCenterId,
       globalVolumeId: mount.volumeId,
       globalMountPath: mount.path,
       estimatedSecondsPerScene: candidate.secondsPerScene,
       performanceBasis: candidate.performanceBasis,
-      estimatedProductionCostUsd: actualEstimatedCostUsd
+      secondsPerScene: candidate.secondsPerScene,
+      startupSeconds: candidate.startupSeconds,
+      estimatedGpuSeconds: candidate.estimatedGpuSeconds,
+      estimatedProductionCostUsd: candidate.estimatedProductionCostUsd,
+      verifiedHourlyRateUsd: actualRate
     },
     estimate: {
       ...estimate,
@@ -398,7 +544,12 @@ async function adoptCandidate(pod, candidate, mount, session, production, estima
   return { pod: fullPod, session: nextSession, production: productionRecord };
 }
 
-export async function recoverUnavailablePod({ production, session, existingPodId }) {
+export async function recoverUnavailablePod({
+  production,
+  session,
+  existingPodId,
+  approvedSelection
+}) {
   let sourcePod;
   try {
     sourcePod = await getPodV2(existingPodId);
@@ -429,19 +580,40 @@ export async function recoverUnavailablePod({ production, session, existingPodId
       throw requiredScopeError(error, "reading GPU prices, compatibility, and live stock", "catalog:read");
     }
 
-    const budget = getBudget(
-      Number(process.env.RUNPOD_MAX_BUDGET_USD || 2),
-      getCosts()
-    );
+    const budget = pilotBudget();
     const activeSessionCost = getSessionCost(session);
     const candidates = rankCompatibleGpuCandidates({
       gpus,
       production,
       productions: getProductions(),
       remainingUsd: Math.max(0, budget.remainingUsd - activeSessionCost.costUsd)
+    }).map((candidate) => {
+      const gpu = gpus.find((item) => item.id === candidate.gpuId);
+      return {
+        ...candidate,
+        availableCudaVersions: gpu.cudaVersions
+          .filter((item) => item.available && versionAtLeast(item.version, MIN_CUDA_VERSION))
+          .map((item) => item.version)
+          .sort()
+      };
     });
 
     if (candidates.length) {
+      const selectedGpu = gpus.find((item) => item.id === candidates[0].gpuId);
+      const currentSelection = {
+        ...candidates[0],
+        availableCudaVersions: selectedGpu.cudaVersions
+          .filter((item) => item.available && versionAtLeast(item.version, MIN_CUDA_VERSION))
+          .map((item) => item.version)
+          .sort(),
+        globalVolumeId: mount.volumeId,
+        globalMountPath: mount.path
+      };
+      if (approvedSelection && !sameApprovedSelection(approvedSelection, currentSelection)) {
+        throw new Error(
+          "Live GPU prices or availability changed after approval; refresh the estimate and approve again. No recovery Pod was started."
+        );
+      }
       let pods;
       try {
         pods = await listPodsV2();
@@ -473,7 +645,7 @@ export async function recoverUnavailablePod({ production, session, existingPodId
         );
       }
 
-      for (const candidate of candidates) {
+      for (const candidate of approvedSelection ? candidates.slice(0, 1) : candidates) {
         const name = podName(production.id, candidate.gpuId);
         let pod = await findExistingPod(name, pods);
         if (pod && !["EXITED", "STOPPED", "ERROR"].includes(pod.status)) {

@@ -77,6 +77,9 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
   let mockVideo;
   let promptRequests = 0;
   let modelsAvailable = true;
+  let mockGpuRate = 0.71;
+  let mockGpuAvailability = "HIGH";
+  let duplicateRecoveryPod = null;
 
   const runpod = createServer(async (request, response) => {
     const chunks = [];
@@ -88,7 +91,38 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
         id: "mock-pod",
         status: podStatus,
         gpu: { id: "mock-gpu" },
+        dataCenterId: "mock-dc",
+        cudaVersion: "12.8",
+        mounts: { global: [{ volumeId: "mock-volume", path: "/workspace" }] },
         cost: 0.71
+      }));
+      return;
+    }
+    if (request.url === "/v2/global-volumes/mock-volume" && request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "mock-volume" }));
+      return;
+    }
+    if (request.url.startsWith("/v2/catalog/gpus?") && request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ gpus: [{
+        id: "mock-gpu",
+        name: "Mock GPU",
+        manufacturer: "NVIDIA",
+        memory: 24,
+        secure: true,
+        availability: mockGpuAvailability,
+        price: { secure: mockGpuRate },
+        cudaVersions: [{ version: "12.8", available: true }],
+        dataCenters: [{ id: "mock-dc", availability: mockGpuAvailability }]
+      }] }));
+      return;
+    }
+    if (request.url.startsWith("/v2/pods?") && request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        pods: duplicateRecoveryPod ? [duplicateRecoveryPod] : [],
+        pagination: { hasNextPage: false, nextCursor: null }
       }));
       return;
     }
@@ -295,23 +329,69 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     assert.ok(prepared.production.songDuration >= 278);
     assert.ok(prepared.estimate.estimatedCostUsd > 0);
 
+    duplicateRecoveryPod = {
+      id: "stale-recovery-pod",
+      name: `psm-${prepared.production.id}-old`,
+      status: "EXITED"
+    };
+    const duplicateBlocked = await fetch(
+      `${base}/api/production/${prepared.production.id}/recovery-estimate`
+    );
+    assert.equal(duplicateBlocked.status, 409);
+    assert.match((await duplicateBlocked.json()).error, /previous recovery Pod/);
+    duplicateRecoveryPod = null;
+
+    let liveEstimate = await json(await fetch(
+      `${base}/api/production/${prepared.production.id}/recovery-estimate`
+    ));
+    assert.equal(liveEstimate.selection.gpuId, "mock-gpu");
+    assert.equal(liveEstimate.estimate.dataCenterId, "mock-dc");
+    assert.equal(liveEstimate.estimate.globalMountPath, "/workspace");
+    assert.equal(liveEstimate.estimate.budgetLimitUsd, 2);
+    assert.deepEqual(podOperations, []);
+
+    mockGpuRate = 0.70;
+    const changedCatalog = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved: true, selection: liveEstimate.selection })
+    });
+    assert.equal(changedCatalog.status, 409);
+    assert.match((await changedCatalog.json()).error, /Live GPU prices or availability changed/);
+    assert.deepEqual(podOperations, []);
+    mockGpuRate = 0.71;
+
+    mockGpuAvailability = "LOW";
+    const changedAvailability = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved: true, selection: liveEstimate.selection })
+    });
+    assert.equal(changedAvailability.status, 409);
+    assert.match((await changedAvailability.json()).error, /Live GPU prices or availability changed/);
+    assert.deepEqual(podOperations, []);
+    mockGpuAvailability = "HIGH";
+
     process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "50000";
     const overBudget = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved: true })
+      body: JSON.stringify({ approved: true, selection: liveEstimate.selection })
     });
     assert.equal(overBudget.status, 409);
-    assert.match((await overBudget.json()).error, /exceeds the remaining budget/);
+    assert.match((await overBudget.json()).error, /No compatible GPU.*within the remaining pilot budget/);
     assert.deepEqual(podOperations, []);
 
     process.env.RUNPOD_ESTIMATED_SECONDS_PER_SCENE = "1";
+    liveEstimate = await json(await fetch(
+      `${base}/api/production/${prepared.production.id}/recovery-estimate`
+    ));
     const watchdogUrl = process.env.RUNPOD_WATCHDOG_URL;
     delete process.env.RUNPOD_WATCHDOG_URL;
     const noWatchdog = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved: true })
+      body: JSON.stringify({ approved: true, selection: liveEstimate.selection })
     });
     assert.equal(noWatchdog.status, 409);
     assert.match((await noWatchdog.json()).error, /RUNPOD_WATCHDOG_URL/);
@@ -322,7 +402,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     const noApproval = await fetch(`${base}/api/production/${prepared.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved: false })
+      body: JSON.stringify({ approved: false, selection: liveEstimate.selection })
     });
     assert.equal(noApproval.status, 400);
     assert.deepEqual(podOperations, []);
@@ -330,7 +410,7 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     const started = await json(await fetch(`${base}/api/production/${prepared.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved: true })
+      body: JSON.stringify({ approved: true, selection: liveEstimate.selection })
     }));
     assert.equal(started.production.status, "starting");
 
@@ -399,10 +479,13 @@ test("full production uses mocked RunPod and ComfyUI, exports 1080p bilingual vi
     secondForm.append("lyricsEnglish", "I will find my way");
     secondForm.append("lyricsSpanish", "Encontraré mi camino");
     const missingModels = await prepare(base, secondForm);
+    const missingModelsEstimate = await json(await fetch(
+      `${base}/api/production/${missingModels.production.id}/recovery-estimate`
+    ));
     await json(await fetch(`${base}/api/production/${missingModels.production.id}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved: true })
+      body: JSON.stringify({ approved: true, selection: missingModelsEstimate.selection })
     }));
 
     let failedProduction;

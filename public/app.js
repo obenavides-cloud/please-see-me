@@ -2,6 +2,7 @@ let currentProductionId = null;
 let billingApproved = false;
 let hasEstimate = false;
 let currentMode = "pilot";
+let currentRecoverySelection = null;
 let productionCanStart = false;
 let polling = false;
 let progressTerminal = false;
@@ -113,15 +114,21 @@ function showEstimate(estimate, error) {
     return;
   }
   errorElement.hidden = true;
+  const liveGpu = estimate.gpuName
+    ? `<span>Live selection: ${escapeHtml(estimate.gpuName)} · ${estimate.vramGb} GB VRAM · CUDA ${escapeHtml(estimate.availableCudaVersions.join(", "))} · GPU ${escapeHtml(estimate.gpuAvailability)} / data-center ${escapeHtml(estimate.availability)} stock at ${escapeHtml(estimate.dataCenterId)}</span>
+       <span>Persistent volume verified at ${escapeHtml(estimate.globalMountPath)}</span>`
+    : "";
   element.innerHTML = `
     <strong>Estimated GPU cost: US$${estimate.estimatedCostUsd.toFixed(2)}</strong>
+    ${liveGpu}
     <span>${estimate.sceneCount} scenes · ${Math.ceil(estimate.estimatedGpuSeconds / 60)} estimated GPU minutes · US$${estimate.hourlyRateUsd.toFixed(2)}/hour</span>
-    <span>Budget remaining before approval: US$${estimate.remainingUsd.toFixed(2)} (configurable limit US$${estimate.budgetLimitUsd.toFixed(2)})</span>
+    <span>Budget remaining before approval: US$${estimate.remainingUsd.toFixed(2)} (pilot limit US$${estimate.budgetLimitUsd.toFixed(2)})</span>
     <small>${escapeHtml(estimate.timingBasis)} · ${estimate.retryReserveFactor}× retry allowance · includes startup and shutdown margin. Actual cost can vary; the approved budget is enforced by a separately hosted watchdog.</small>`;
   updateStartButton();
 }
 
 function showStoryboard(production) {
+  currentRecoverySelection = null;
   document.querySelector("#productionPanel").hidden = false;
   currentMode = production.mode || "pilot";
   updateProductionStartAction(production);
@@ -186,8 +193,27 @@ function renderProgress(production) {
 async function loadProduction(id) {
   const result = await api(`/api/production/${encodeURIComponent(id)}`);
   showStoryboard(result.production);
-  showEstimate(result.estimate, result.estimateError);
+  await showProductionEstimate(result.production, result.estimate, result.estimateError);
   return result.production;
+}
+
+async function showProductionEstimate(production, estimate, error) {
+  if (production.mode === "pilot" && canRetryPilotStartup(production)) {
+    try {
+      const liveEstimate = await api(
+        `/api/production/${encodeURIComponent(production.id)}/recovery-estimate`
+      );
+      currentRecoverySelection = liveEstimate.selection;
+      showEstimate(liveEstimate.estimate, null);
+      return;
+    } catch (estimateError) {
+      currentRecoverySelection = null;
+      showEstimate(null, estimateError.message);
+      return;
+    }
+  }
+  currentRecoverySelection = null;
+  showEstimate(estimate, error);
 }
 
 async function waitForPreparation(id) {
@@ -213,7 +239,7 @@ async function loadLatestProduction() {
     if (latest?.status === "preparing") {
       const result = await waitForPreparation(latest.id);
       showStoryboard(result.production);
-      showEstimate(result.estimate, result.estimateError);
+      await showProductionEstimate(result.production, result.estimate, result.estimateError);
     } else if (latest) {
       await loadProduction(latest.id);
     }
@@ -235,7 +261,7 @@ document.querySelector("#productionForm").addEventListener("submit", async (even
     });
     const result = await waitForPreparation(accepted.preparationId);
     showStoryboard(result.production);
-    showEstimate(result.estimate, result.estimateError);
+    await showProductionEstimate(result.production, result.estimate, result.estimateError);
     progressTerminal = false;
     message.textContent = "Storyboard ready. Review the estimate and approve before rendering.";
     document.querySelector("#approveBudget").checked = false;
@@ -260,7 +286,7 @@ document.querySelector("#approvePilot").addEventListener("click", async () => {
     });
     document.querySelector("#approveBudget").checked = false;
     showStoryboard(result.production);
-    showEstimate(result.estimate, result.estimateError);
+    await showProductionEstimate(result.production, result.estimate, result.estimateError);
     document.querySelector("#prepareMessage").textContent =
       "Pilot quality approved. Review the full-production estimate, then explicitly approve its budget.";
   } catch (error) {
@@ -276,12 +302,18 @@ document.querySelector("#startProduction").addEventListener("click", async () =>
   try {
     const result = await api(`/api/production/${encodeURIComponent(currentProductionId)}/start`, {
       method: "POST",
-      body: JSON.stringify({ approved: true })
+      body: JSON.stringify({ approved: true, selection: currentRecoverySelection })
     });
     showStoryboard(result.production);
     document.querySelector("#approveBudget").checked = false;
     await refreshPods();
   } catch (error) {
+    document.querySelector("#approveBudget").checked = false;
+    try {
+      await loadProduction(currentProductionId);
+    } catch {
+      currentRecoverySelection = null;
+    }
     document.querySelector("#estimateError").hidden = false;
     document.querySelector("#estimateError").textContent = error.message;
     updateStartButton();

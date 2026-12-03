@@ -24,6 +24,7 @@ import { probeVideo, concatVideos, normalizeVideo, validateImage, validateVideo 
 import { DEFAULT_MAX_BUDGET_USD, getBudget, getStopAt } from "./budget.js";
 import { createPilotStoryboard, SCENE_SECONDS } from "./production.js";
 import { approvePilotQuality, beginProduction, estimateProduction, resumeActiveProductions } from "./production-runner.js";
+import { estimateRecoveryCandidate } from "./runpod-recovery.js";
 import { finishRunpodSession, stopRunpodSessionIfDue } from "./runpod-session.js";
 import { scheduleWatchdogSession } from "./watchdog-client.js";
 import { alignBilingualLyrics } from "./lyrics.js";
@@ -433,6 +434,35 @@ export function createApp() {
     res.json({ production: publicProduction(production), estimate, estimateError });
   });
 
+  app.get("/api/production/:id/recovery-estimate", async (req, res) => {
+    const production = getProduction(req.params.id);
+    if (!production) return res.status(404).json({ error: "Production not found" });
+    const retryableCapacityFailure = production.status === "failed" &&
+      production.scenes?.length === 4 &&
+      production.scenes.every((scene) => scene.status === "pending") &&
+      /not enough free gpu|insufficient.*gpu|no available.*gpu|host machine/i.test(production.error || "");
+    const retryableStartupFailure = production.status === "failed" &&
+      production.phase === "startup-failed";
+    if (
+      production.mode !== "pilot" ||
+      production.scenes?.length !== 4 ||
+      (production.status !== "prepared" && !retryableStartupFailure && !retryableCapacityFailure)
+    ) {
+      return res.status(409).json({ error: "Only a prepared or startup-failed four-scene pilot can be estimated for retry" });
+    }
+    if (getRunpodSession()) {
+      return res.status(409).json({ error: "A RunPod billing session is already active" });
+    }
+    const podId = getActivePodId();
+    if (!podId) return res.status(409).json({ error: "No active RunPod Pod ID is configured" });
+    try {
+      const result = await estimateRecoveryCandidate({ production, existingPodId: podId });
+      res.json(result);
+    } catch (error) {
+      res.status(409).json({ error: error.message });
+    }
+  });
+
   app.post("/api/production/:id/approve-quality", (req, res) => {
     if (req.body?.qualityApproved !== true) {
       return res.status(400).json({ error: "Explicit pilot quality approval is required" });
@@ -454,7 +484,7 @@ export function createApp() {
       return res.status(400).json({ error: "Explicit budget approval is required" });
     }
     try {
-      const production = await beginProduction(req.params.id);
+      const production = await beginProduction(req.params.id, req.body.selection);
       res.status(202).json({ production: publicProduction(production) });
     } catch (error) {
       res.status(409).json({ error: error.message });

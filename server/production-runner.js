@@ -12,7 +12,10 @@ import {
 import { getBudget, getStopAt } from "./budget.js";
 import { executePodCommand, getPodV2, resumePod, stopPodV2 } from "./runpod.js";
 import {
+  assertNoRecoveryPodDuplicates,
+  estimateRecoveryCandidate,
   isGpuCapacityError,
+  MAX_PILOT_BUDGET_USD,
   recoverUnavailablePod,
   verifyRecoveryPlacement
 } from "./runpod-recovery.js";
@@ -37,6 +40,7 @@ const DEFAULT_STARTUP_SECONDS = 300;
 const AUTO_STOP_GUARD_SECONDS = 120;
 const RETRY_RESERVE_FACTOR = 1.25;
 const PRODUCTION_TERMINAL_STATES = new Set(["quality-review", "completed", "failed"]);
+const productionStartRequests = new Set();
 
 function dataPath(directory, filename) {
   return path.resolve(process.env.DATA_DIR || "data", directory, filename);
@@ -286,6 +290,54 @@ async function startPodWithRecovery(production, session) {
   if (!Number.isFinite(configuredPodRate) || configuredPodRate <= 0 || configuredPodRate > 0.75) {
     throw new Error("The existing Pod's actual price is unknown or exceeds the US$0.75/hour limit");
   }
+  const approvedSelection = production.recoverySelection;
+  if (approvedSelection) {
+    const configuredPodStopped = ["EXITED", "STOPPED"].includes(configuredPod.status);
+    if (configuredPodStopped) {
+      const refreshedPlan = await estimateRecoveryCandidate({
+        production,
+        existingPodId: session.podId
+      });
+      if (!sameApprovedSelection(approvedSelection, refreshedPlan.selection)) {
+        throw new Error(
+          "Live GPU prices or availability changed after approval; refresh the estimate and approve again before startup"
+        );
+      }
+    } else {
+      await assertNoRecoveryPodDuplicates({
+        productionId: production.id,
+        existingPodId: session.podId
+      });
+    }
+    const matchesSelection = configuredPod.gpu?.id === approvedSelection.gpuId &&
+      configuredPod.dataCenterId === approvedSelection.dataCenterId &&
+      configuredPodRate <= approvedSelection.hourlyRateUsd &&
+      (configuredPod.mounts?.global || []).some((mount) =>
+        mount.volumeId === approvedSelection.globalVolumeId &&
+        mount.path === approvedSelection.globalMountPath
+      );
+    if (!matchesSelection) {
+        if (!configuredPodStopped) {
+          throw new Error("The active Pod does not match the approved GPU selection; refusing to replace it during recovery");
+        }
+      const recovered = await recoverUnavailablePod({
+        production,
+        session,
+        existingPodId: session.podId,
+        approvedSelection
+      });
+      saveProduction(recovered.production);
+      return {
+        podId: recovered.pod.id,
+        session: recovered.session,
+        production: recovered.production
+      };
+    }
+    await assertNoRecoveryPodDuplicates({
+      productionId: production.id,
+      existingPodId: session.podId
+    });
+  }
   if (configuredPod.gpu?.id && configuredPod.gpu.id !== session.gpuTypeId) {
     session = { ...session, gpuTypeId: configuredPod.gpu.id };
     saveRunpodSession(session);
@@ -316,6 +368,7 @@ async function startPodWithRecovery(production, session) {
         await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
       }
     }
+    if (configuredPod.status === "RUNNING") return { podId: session.podId, session };
   }
 
   if (Date.now() >= Date.parse(session.stopAt)) {
@@ -324,7 +377,8 @@ async function startPodWithRecovery(production, session) {
   const recovered = await recoverUnavailablePod({
     production,
     session,
-    existingPodId: session.podId
+    existingPodId: session.podId,
+    approvedSelection
   });
   saveProduction(recovered.production);
   return {
@@ -617,7 +671,42 @@ export function approvePilotQuality(id) {
   return { production, estimate, estimateError };
 }
 
-export async function beginProduction(id) {
+function sameApprovedSelection(approved, current) {
+  return approved?.gpuId === current.gpuId &&
+    approved?.dataCenterId === current.dataCenterId &&
+    approved?.gpuName === current.gpuName &&
+    Number(approved?.vramGb) === current.vramGb &&
+    approved?.gpuAvailability === current.gpuAvailability &&
+    approved?.availability === current.availability &&
+    approved?.performanceBasis === current.performanceBasis &&
+    approved?.globalVolumeId === current.globalVolumeId &&
+    approved?.globalMountPath === current.globalMountPath &&
+    JSON.stringify(approved?.availableCudaVersions) === JSON.stringify(current.availableCudaVersions) &&
+    Math.abs(Number(approved.secondsPerScene) - current.secondsPerScene) < 1e-9 &&
+    Math.abs(Number(approved.startupSeconds) - current.startupSeconds) < 1e-9 &&
+    Math.abs(Number(approved.estimatedGpuSeconds) - current.estimatedGpuSeconds) < 1e-9 &&
+    Number.isFinite(Number(approved.hourlyRateUsd)) &&
+    Number.isFinite(Number(approved.estimatedProductionCostUsd)) &&
+    Number(approved.budgetLimitUsd) === current.budgetLimitUsd &&
+    Math.abs(Number(approved.spentUsd) - current.spentUsd) < 1e-9 &&
+    Math.abs(Number(approved.remainingUsd) - current.remainingUsd) < 1e-9 &&
+    Math.abs(Number(approved.hourlyRateUsd) - current.hourlyRateUsd) < 1e-9 &&
+    Math.abs(Number(approved.estimatedProductionCostUsd) - current.estimatedProductionCostUsd) < 1e-9;
+}
+
+export async function beginProduction(id, approvedSelection) {
+  if (productionStartRequests.has(id)) {
+    throw new Error("A production start request is already being verified");
+  }
+  productionStartRequests.add(id);
+  try {
+    return await beginProductionOnce(id, approvedSelection);
+  } finally {
+    productionStartRequests.delete(id);
+  }
+}
+
+async function beginProductionOnce(id, approvedSelection) {
   const production = getProduction(id);
   if (!production) throw new Error("Production was not found");
   const retryableCapacityFailure = production.status === "failed" &&
@@ -640,16 +729,32 @@ export async function beginProduction(id) {
   if (!podId) throw new Error("No active RunPod Pod ID is configured");
   if (getRunpodSession()) throw new Error("A RunPod billing session is already active");
 
-  const estimate = estimateProduction(production);
+  if (production.mode !== "pilot" || production.scenes?.length !== 4) {
+    throw new Error("Only the saved four-scene pilot can use the live GPU approval flow");
+  }
+  const { selection, estimate } = await estimateRecoveryCandidate({
+    production,
+    existingPodId: podId
+  });
+  if (!sameApprovedSelection(approvedSelection, selection)) {
+    throw new Error("Live GPU prices or availability changed; refresh the estimate and approve the current selection");
+  }
   const startedAt = new Date().toISOString();
-  const budget = getBudget(Number(process.env.RUNPOD_MAX_BUDGET_USD || 10), getCosts());
-  const budgetStopAt = getStopAt(startedAt, budget.remainingUsd, estimate.hourlyRateUsd);
-  const stopAt = budgetStopAt;
+  const maxBudgetUsd = Math.min(
+    Number(process.env.RUNPOD_MAX_BUDGET_USD || MAX_PILOT_BUDGET_USD),
+    MAX_PILOT_BUDGET_USD
+  );
+  const budget = getBudget(maxBudgetUsd, getCosts());
+  if (estimate.estimatedCostUsd > budget.remainingUsd) {
+    throw new Error("The current GPU estimate exceeds the remaining US$2 pilot budget");
+  }
+  const stopAt = getStopAt(startedAt, budget.remainingUsd, estimate.hourlyRateUsd);
   const session = {
     podId,
     productionId: id,
     startedAt,
     stopAt,
+    gpuTypeId: selection.gpuId,
     hourlyRateUsd: estimate.hourlyRateUsd,
     budgetLimitUsd: estimate.budgetLimitUsd,
     estimatedCostUsd: estimate.estimatedCostUsd
@@ -661,11 +766,12 @@ export async function beginProduction(id) {
     phase: "starting-pod",
     approvedAt: startedAt,
     estimate,
+    recoverySelection: selection,
     stopAt,
     error: null,
     progressMessage: retryableStartupFailure || retryableCapacityFailure
-      ? "Approved retry; starting the existing Pod and checking compatible GPU availability if needed"
-      : "Approved; starting the existing Pod and checking ComfyUI"
+      ? "Approved retry; starting the lowest-cost compatible GPU with live stock, then checking ComfyUI"
+      : "Approved; starting the lowest-cost compatible GPU with live stock, then checking ComfyUI"
   });
   launchProduction(id);
   return getProduction(id);
